@@ -102,6 +102,9 @@ class BatchManager:
         state = self._checkpoint(record["email"]) if state is None else state
         if not state or state.get("operation_id") != record["id"]:
             return False
+        state_email = state.get("email")
+        if not isinstance(state_email, str) or state_email.casefold() != record["email"].casefold():
+            return False
         line = self._checkpoint_result(state)
         if line:
             before = local_tool.parse_line(record["input_line"])
@@ -114,6 +117,10 @@ class BatchManager:
             return True
         if state.get("stage") in local_tool.STAGES:
             record["stage"] = state["stage"]
+        if state.get("stage") == "sessions_pending" and not record.get("diagnostic"):
+            diagnostic = state.get("sessions_cleanup_diagnostic")
+            if local_tool.session_list_issue(diagnostic):
+                record["diagnostic"] = {key: diagnostic[key] for key in ("stage", "reason")}
         return False
 
     @staticmethod
@@ -190,6 +197,10 @@ class BatchManager:
         public["cleanup_pending"] = record.get("stage") == "sessions_pending" and record["status"] != "success"
         if public["cleanup_pending"]:
             public["has_result"] = self._pending_result(record) is not None
+            if record["status"] == "interrupted":
+                issue = local_tool.session_list_issue(record.get("diagnostic"))
+                if issue:
+                    public["message"] = issue
         if record["id"] == self._blocked_record:
             public.update(status="interrupted", message=PERSISTENCE_ERROR, has_result=False)
         return public

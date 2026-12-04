@@ -33,6 +33,8 @@ from relay_desk import RelayDesk, DeskError
 from relay_admin import RelayError
 from relay_reauth import RelayReauthManager
 from relay_watch import RelayWatchManager
+from registration_manager import REGISTRATION_VERSION, RegistrationManager
+from registration_mail import RegistrationError
 
 
 APP_ID = "chatgpt-2fa-local-web"
@@ -43,7 +45,7 @@ RELAY_LOGIN_VERSION = 4
 RELAY_WORKSPACE_VERSION = 2
 ONBOARDING_VERSION = 1
 RELAY_SAVED_SITES_VERSION = 1
-SESSION_CLEANUP_VERSION = 3
+SESSION_CLEANUP_VERSION = 6
 LOGIN_DIAGNOSTIC_VERSION = 2
 RELAY_REAUTH_VERSION = 3
 RELAY_WATCH_VERSION = 1
@@ -133,6 +135,7 @@ _PUBLIC_MESSAGES.update({
 })
 _PUBLIC_MESSAGES.update(local_tool.BROWSER_ONBOARDING_MESSAGES.values())
 _PUBLIC_MESSAGES.update(local_tool.SESSION_CLEANUP_MESSAGES.values())
+_PUBLIC_MESSAGES.update(local_tool.SESSION_LIST_ISSUES.values())
 _PUBLIC_MESSAGES.update({local_tool.SESSION_CLEANUP_PENDING, local_tool.SESSION_CLEANUP_RESUME})
 _PUBLIC_MESSAGES.add("退出其他会话选项必须为开启或关闭。")
 _PUBLIC_MESSAGES.update("当前阶段：" + text for text in (*local_tool.STAGES.values(), "未知"))
@@ -160,24 +163,30 @@ def reply_error(status: int, message: str) -> JSONResponse:
 
 def create_app(*, runner: Callable | None = None, result_path: Path | None = None,
                history_path: Path | None = None, checkpoint_dir: Path | None = None,
-               relay_desk: RelayDesk | None = None) -> FastAPI:
+               relay_desk: RelayDesk | None = None, registration_runner: Callable | None = None,
+               registration_path: Path | None = None) -> FastAPI:
     manager = BatchManager(runner=runner, result_path=result_path, history_path=history_path,
                            checkpoint_dir=checkpoint_dir, public_message=public_message)
     token = secrets.token_urlsafe(32)
     relay = relay_desk if relay_desk is not None else RelayDesk()
     reauth = RelayReauthManager(manager, relay)
     admission_gate = threading.Lock()
-    watch = RelayWatchManager(manager, relay, reauth, admission_gate)
+    registration_file = registration_path or ((history_path.parent / "registrations.dpapi") if history_path else local_tool.RUNTIME / "private" / "registrations.dpapi")
+    registration = RegistrationManager(registration_file, runner=registration_runner,
+        operation_path=(registration_file.parent / "operation.lock") if history_path or registration_path else local_tool.RUNTIME / "operation.lock")
+    watch = RelayWatchManager(manager, relay, reauth, admission_gate, external_busy=registration.is_active)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         manager.initialize()
         reauth.initialize()
+        registration.initialize()
         watch.initialize()
         try:
             yield
         finally:
             await asyncio.to_thread(watch.close)
+            await asyncio.to_thread(registration.close)
             await asyncio.to_thread(reauth.close)
             await asyncio.to_thread(relay.close)
             await asyncio.to_thread(manager.close)
@@ -188,6 +197,7 @@ def create_app(*, runner: Callable | None = None, result_path: Path | None = Non
     app.state.relay = relay
     app.state.reauth = reauth
     app.state.watch = watch
+    app.state.registration = registration
 
     @app.middleware("http")
     async def local_boundary(request: Request, call_next):
@@ -223,6 +233,11 @@ def create_app(*, runner: Callable | None = None, result_path: Path | None = Non
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_request: Request, _exc: RequestValidationError):
         return reply_error(422, "请求格式不正确，请重新填写。")
+
+    @app.exception_handler(RegistrationError)
+    async def registration_failure(_request: Request, exc: RegistrationError):
+        status = {"input": 422, "busy": 409, "missing": 404}.get(exc.stage, 503)
+        return reply_error(status, exc.message)
 
     async def body_json(request: Request, *, allowed: set[str], maximum: int = 4194304) -> dict:
         if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
@@ -275,7 +290,7 @@ def create_app(*, runner: Callable | None = None, result_path: Path | None = Non
                     rotation = manager.snapshot()
                     monitoring = watch.snapshot()
                     if ((rotation and rotation.get("status") == "running") or reauth.is_active()
-                            or relay.has_active_login() or monitoring.get("active_batch_id")):
+                            or relay.has_active_login() or monitoring.get("active_batch_id") or registration.is_active()):
                         raise HTTPException(409, "账号任务正在处理，请等待结束后再更新登录资料。")
                     site_id = data.get("site_id")
                     interval = data.get("interval_minutes", monitoring["interval_minutes"])
@@ -306,6 +321,8 @@ def create_app(*, runner: Callable | None = None, result_path: Path | None = Non
                 raise HTTPException(422, "请提交一个邮箱和该账号的入站设置。")
             def start_relay():
                 with admission_gate:
+                    if registration.is_active():
+                        raise HTTPException(409, "账号设置任务正在运行，请完成后再开始上号。")
                     if data.get("login") is not None:
                         batch = manager.snapshot()
                         if batch and batch.get("status") == "running":
@@ -318,6 +335,8 @@ def create_app(*, runner: Callable | None = None, result_path: Path | None = Non
                 raise HTTPException(422, "请选择需要重授权的账号。")
             def submit_reauth():
                 with admission_gate:
+                    if registration.is_active():
+                        raise HTTPException(409, "账号设置任务正在运行，请完成后再开始重授权。")
                     return method(**data)
             return await asyncio.to_thread(submit_reauth)
         data = await body_json(request, allowed=fields, maximum=32768)
@@ -352,7 +371,8 @@ def create_app(*, runner: Callable | None = None, result_path: Path | None = Non
                 "relay_watch_version": RELAY_WATCH_VERSION,
                 "relay_import_version": RELAY_IMPORT_VERSION,
                 "session_cleanup_version": SESSION_CLEANUP_VERSION,
-                "login_diagnostic_version": LOGIN_DIAGNOSTIC_VERSION}
+                "login_diagnostic_version": LOGIN_DIAGNOSTIC_VERSION,
+                "registration_version": REGISTRATION_VERSION, "registration_active": registration.is_active()}
 
     @app.get("/api/bootstrap")
     async def bootstrap():
@@ -364,6 +384,7 @@ def create_app(*, runner: Callable | None = None, result_path: Path | None = Non
                 "relay_import_version": RELAY_IMPORT_VERSION,
                 "session_cleanup_version": SESSION_CLEANUP_VERSION,
                 "login_diagnostic_version": LOGIN_DIAGNOSTIC_VERSION,
+                "registration_version": REGISTRATION_VERSION,
                 "token": token, "batch": manager.snapshot(),
                 "settings": manager.settings(), "has_last_result": manager.has_last_result(),
                 "history_count": manager.history(limit=0)["total"]}
@@ -381,7 +402,7 @@ def create_app(*, runner: Callable | None = None, result_path: Path | None = Non
             raise HTTPException(422, "请填写多行账号，并使用有效选项。")
         def submit_rotation():
             with admission_gate:
-                if reauth.is_active() or relay.has_active_login():
+                if reauth.is_active() or relay.has_active_login() or registration.is_active():
                     raise HTTPException(409, "中转站授权任务正在运行，请完成后再更换 2FA。")
                 return {"batch": manager.submit(lines, use_system_proxy=use_proxy, browser_login=browser,
                                                 skip_history_confirmation=skip_confirmation, logout_other_sessions=cleanup)}
@@ -398,7 +419,7 @@ def create_app(*, runner: Callable | None = None, result_path: Path | None = Non
             raise HTTPException(422, "请选择有效的待确认记录。")
         def decide_rotation():
             with admission_gate:
-                if confirm and (reauth.is_active() or relay.has_active_login()):
+                if confirm and (reauth.is_active() or relay.has_active_login() or registration.is_active()):
                     raise HTTPException(409, "中转站授权任务正在运行，请完成后再确认更换 2FA。")
                 return {"batch": manager.decide(batch_id, ids, confirm=confirm)}
         return await asyncio.to_thread(decide_rotation)
@@ -416,7 +437,7 @@ def create_app(*, runner: Callable | None = None, result_path: Path | None = Non
         await body_json(request, allowed=set(), maximum=1024)
         def resume_rotation():
             with admission_gate:
-                if reauth.is_active() or relay.has_active_login():
+                if reauth.is_active() or relay.has_active_login() or registration.is_active():
                     raise HTTPException(409, "中转站授权任务正在运行，请完成后再继续 2FA 任务。")
                 return {"batch": manager.resume(batch_id)}
         return await asyncio.to_thread(resume_rotation)
@@ -426,6 +447,49 @@ def create_app(*, runner: Callable | None = None, result_path: Path | None = Non
         if len(q) > 320 or (status and status not in STATUSES) or not 0 <= offset <= 1000000 or not 1 <= limit <= 100:
             raise HTTPException(422, "历史记录查询条件不正确。")
         return manager.history(q=q, status=status, offset=offset, limit=limit)
+
+    def ensure_registration_available():
+        batch = manager.snapshot()
+        if (batch and batch.get("status") == "running") or reauth.is_active() or relay.has_active_login():
+            raise RegistrationError("已有更换 2FA 或中转站账号任务正在执行，请完成后再设置账号。", stage="busy")
+
+    @app.get("/api/registration")
+    async def registration_history():
+        return registration.snapshot()
+
+    @app.post("/api/registration/batches", status_code=202)
+    async def registration_submit(request: Request):
+        payload = await body_json(request, allowed={"lines", "request_id", "profiles", "default_birthdate"}, maximum=524288)
+        def create_registration():
+            with admission_gate:
+                previous = any(b["request_id"] == payload.get("request_id") for b in registration.snapshot()["batches"])
+                if not previous:
+                    ensure_registration_available()
+                return {"batch": registration.submit(payload.get("lines"), payload.get("request_id"),
+                    payload.get("profiles"), default_birthdate=payload.get("default_birthdate"))}
+        return await asyncio.to_thread(create_registration)
+
+    @app.post("/api/registration/tasks/{task_id}/resume")
+    async def registration_resume(task_id: str, request: Request):
+        payload = await body_json(request, allowed={"profile", "default_birthdate"}, maximum=4096)
+        def continue_registration():
+            with admission_gate:
+                ensure_registration_available()
+                return registration.resume(task_id, payload.get("profile"), default_birthdate=payload.get("default_birthdate"))
+        return await asyncio.to_thread(continue_registration)
+
+    @app.post("/api/registration/batches/{batch_id}/stop")
+    async def registration_stop(batch_id: str, request: Request):
+        await body_json(request, allowed=set(), maximum=1024)
+        return registration.stop(batch_id)
+
+    @app.get("/api/registration/batches/{batch_id}/results")
+    async def registration_results(batch_id: str):
+        return registration.results(batch_id)
+
+    @app.get("/api/registration/tasks/{task_id}/credentials")
+    async def registration_credentials(task_id: str):
+        return registration.credentials(task_id)
 
     @app.get("/api/history/{record_id}/result")
     async def history_result(record_id: str):
@@ -487,7 +551,8 @@ def _existing_service() -> str:
                  and payload.get("relay_watch_version") == RELAY_WATCH_VERSION
                  and payload.get("relay_import_version") == RELAY_IMPORT_VERSION
                  and payload.get("session_cleanup_version") == SESSION_CLEANUP_VERSION
-                 and payload.get("login_diagnostic_version") == LOGIN_DIAGNOSTIC_VERSION)
+                 and payload.get("login_diagnostic_version") == LOGIN_DIAGNOSTIC_VERSION
+                 and payload.get("registration_version") == REGISTRATION_VERSION)
         return "same" if ready else "outdated"
     except Exception:
         return "other"

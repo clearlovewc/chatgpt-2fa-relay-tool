@@ -12,6 +12,8 @@
   <script src="/assets/relay-reauth.js" defer></script>
   <script src="/assets/relay-watch.js" defer></script>
   <script src="/assets/relay.js" defer></script>
+  <script src="/assets/history-selection.js" defer></script>
+  <script src="/assets/register.js" defer></script>
   <script src="/assets/app.js" defer></script>
 </head>
 <body>
@@ -37,6 +39,7 @@
         <a id="workspaceNav" aria-label="批量更换" class="nav-item active" href="#workspace" aria-current="page"><svg class="icon"><use href="#i-key"/></svg><span>批量更换</span><span class="nav-dot"></span></a>
         <a id="historyNav" aria-label="历史记录" class="nav-item" href="#history"><svg class="icon"><use href="#i-clock"/></svg><span>历史记录</span></a>
         <a id="relayNav" class="nav-item" href="#relay"><svg class="icon"><use href="#i-monitor"/></svg><span>中转站上号</span></a>
+        <a id="registerNav" aria-label="设置密码与 2FA" class="nav-item" href="#register"><svg class="icon" aria-hidden="true"><use href="#i-document"/></svg><span>设置密码与 2FA</span></a>
       </nav>
       <div class="sidebar-note"><svg class="icon"><use href="#i-monitor"/></svg><strong id="sidebarNoteTitle">进度与结果自动保存</strong><p id="sidebarNoteText">每一次更换都有记录，刷新后也能继续查看。</p><span class="local-tag"><span class="status-dot"></span>本地工具</span></div>
       <div class="sidebar-bottom">批量处理，逐条确认。</div>
@@ -68,6 +71,12 @@
               <div id="batchSummary" class="batch-summary" hidden><div><strong id="countTotal">0</strong><span>总计</span></div><div><strong id="countSuccess">0</strong><span>成功</span></div><div><strong id="countPending">0</strong><span>待确认</span></div><div><strong id="countError">0</strong><span>未完成</span></div></div>
               <div class="progress-message"><span id="progressIndicator" class="progress-indicator"></span><p id="progressMessage" role="status" aria-live="polite">粘贴多条账号后，点击“开始批量更换”。</p></div>
               <div id="resumeBox" class="resume-box" hidden><p>本批次有中断任务，将按已保存的阶段继续，不会重新创建一轮更换。</p><button id="resumeButton" class="button button-secondary" type="button">继续未完成批次</button></div>
+              <div id="batchResultSelection" class="result-selection-bar" hidden>
+                <label class="checkbox-label"><input id="batchSelectAllResults" type="checkbox"><span>全选本批可读取结果</span></label>
+                <span id="batchSelectedResultsCount" class="result-selection-count" role="status">已选 0 条</span>
+                <button id="batchReadSelectedResults" class="button button-secondary" type="button" disabled>读取所选结果</button>
+                <button id="batchClearResultSelection" class="text-button" type="button" disabled>清空选择</button>
+              </div>
               <div id="batchTableWrap" class="table-scroll batch-table-wrap" hidden><table class="record-table batch-table"><thead><tr><th scope="col">账号</th><th scope="col">处理状态</th><th scope="col">操作</th></tr></thead><tbody id="batchRows"></tbody></table></div>
               <div id="confirmationBox" class="confirmation-box" hidden>
                 <div class="confirmation-heading"><h3>以下账号已有更换记录</h3><span id="confirmationCount" class="badge history">待确认</span></div>
@@ -94,11 +103,69 @@
         </div>
       </section>
 
+      <section id="registerView" aria-labelledby="registerTitle" hidden>
+        <div class="page-heading"><div><h1 id="registerTitle">设置密码与 2FA</h1><p>导入已注册账号，通过邮件验证登录，设置密码并启用 2FA。每条进度自动保存，刷新后可继续查看。</p></div></div>
+        <div class="workspace-grid register-grid">
+          <section class="card" aria-labelledby="registerDetails">
+            <div class="card-heading"><h2 id="registerDetails">已注册账号</h2></div>
+            <form id="registerForm" class="register-fields" autocomplete="off">
+              <div>
+                <label class="field-label" for="registerInput">邮箱----URL</label>
+                <textarea id="registerInput" class="relay-textarea" rows="6" placeholder="member1@gmail.com----https://mail.example.com/code/one&#10;member2@icloud.com----https://mail.example.com/code/two" aria-describedby="registerInputHint" autocomplete="off" autocapitalize="none" spellcheck="false"></textarea>
+                <p id="registerInputHint" class="register-hint" aria-live="polite">每行一个任务，最多 100 条。URL 打开后应直接显示验证码或邮件正文。</p>
+              </div>
+              <p id="registerProfileHint" class="register-hint">只需已注册账号的邮箱和接码 URL。密码自动生成并加密保存；旧任务继续使用已保存的密码和 2FA 进度。</p>
+              <button id="registerStart" class="button button-primary" type="submit" disabled>开始设置密码与 2FA</button>
+            </form>
+            <p id="registerFeedback" class="relay-message" role="status" aria-live="polite"></p>
+          </section>
+          <section class="card" aria-labelledby="registerSetup">
+            <div class="card-heading"><h2 id="registerSetup">处理流程</h2></div>
+            <ol class="register-steps">
+              <li><strong>邮件验证登录</strong><p>打开本机 Chrome 登录已注册账号，从对应 URL 读取本次新邮件验证码。</p></li>
+              <li><strong>保存密码和 2FA</strong><p>生成的密码、2FA 及任务进度加密保存在这台电脑。普通失败继续下一条；官网要求安全验证时保留当前窗口等待，超时暂停队列。</p></li>
+              <li><strong>验证后交付结果</strong><p>密码与新 2FA 登录验证通过后，才能导出“邮箱----密码----2FA”。Business 成员邀请继续使用你已有的 CSV 流程。</p></li>
+            </ol>
+            <div class="register-actions">
+              <button id="registerRefresh" class="button button-secondary" type="button">刷新任务记录</button>
+            </div>
+          </section>
+        </div>
+        <section class="card register-history" aria-labelledby="registerHistoryTitle">
+          <div class="card-heading"><h2 id="registerHistoryTitle">设置任务与历史</h2><span id="registerCount" class="badge neutral">0 条</span></div>
+          <div class="result-selection-bar">
+            <label class="checkbox-label"><input id="registerSelectAllResults" type="checkbox"><span>全选已验证结果</span></label>
+            <span id="registerSelectedResultsCount" class="result-selection-count" role="status">已选 0 条</span>
+            <button id="registerReadSelectedResults" class="button button-secondary" type="button" disabled>读取所选结果</button>
+            <button id="registerClearResultSelection" class="text-button" type="button" disabled>清空选择</button>
+          </div>
+          <p id="registerEmpty" class="register-hint">还没有账号设置任务。</p>
+          <div id="registerBatches"></div>
+        </section>
+        <section id="registerResults" class="card register-history" hidden>
+          <div class="card-heading"><h2 id="registerResultTitle">已验证结果</h2></div>
+          <p id="registerResultNotice" class="register-hint"></p>
+          <textarea id="registerResultText" class="relay-textarea secret-masked" rows="4" readonly autocomplete="off" spellcheck="false"></textarea>
+          <div class="register-actions">
+            <button id="registerReveal" class="button button-secondary" type="button" aria-pressed="false">显示资料</button>
+            <button id="registerCopy" class="button button-secondary" type="button">复制</button>
+            <button id="registerDownload" class="button button-secondary" type="button">下载</button>
+          </div>
+        </section>
+      </section>
+
       <section id="historyView" aria-labelledby="historyTitle" hidden>
         <div class="page-heading"><div><div class="eyebrow">ACTIVITY HISTORY</div><h1 id="historyTitle">历史记录<span class="heading-dot">.</span></h1><p>按账号查找每一次更换，重新查看和下载已保存的结果。</p></div><button id="refreshHistoryButton" class="button button-secondary" type="button"><svg class="icon"><use href="#i-clock"/></svg>刷新记录</button></div>
         <section class="card history-card">
           <form id="historyFilterForm" class="history-filters" autocomplete="off"><div class="search-field"><label for="historySearch" class="field-label">账号邮箱</label><input id="historySearch" type="search" placeholder="输入邮箱搜索" maxlength="320" autocomplete="off"></div><div><label for="historyStatus" class="field-label">处理状态</label><select id="historyStatus"><option value="">全部状态</option><option value="success">成功</option><option value="error">未完成</option><option value="waiting_confirmation">待确认</option><option value="running">处理中</option><option value="queued">排队中</option><option value="skipped">已跳过</option><option value="interrupted">已中断</option></select></div><button class="button button-primary" type="submit">查询</button></form>
           <p id="historyMessage" class="history-message" role="status">正在读取历史记录。</p>
+          <div class="result-selection-bar">
+            <label class="checkbox-label"><input id="historySelectAllResults" type="checkbox"><span>全选本页可读取结果</span></label>
+            <span id="historySelectedResultsCount" class="result-selection-count" role="status">已选 0 条</span>
+            <button id="historyReadSelectedResults" class="button button-secondary" type="button" disabled>读取所选结果</button>
+            <button id="historyClearResultSelection" class="text-button" type="button" disabled>清空选择</button>
+          </div>
+          <p class="result-selection-hint">可跨页勾选后一起读取；更改查询条件会清空选择。同一账号的不同历史记录会分别保留。</p>
           <div class="table-scroll"><table class="record-table history-table"><thead><tr><th scope="col">时间 / 账号</th><th scope="col">处理方式</th><th scope="col">状态 / 阶段</th><th scope="col">操作</th></tr></thead><tbody id="historyRows"></tbody></table></div>
           <div class="pagination"><span id="historyPageInfo">0 条记录</span><div><button id="historyPrev" class="button button-secondary" type="button" disabled>上一页</button><button id="historyNext" class="button button-secondary" type="button" disabled>下一页</button></div></div>
         </section>

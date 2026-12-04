@@ -123,3 +123,114 @@ textarea,select{font:inherit}textarea{resize:vertical}textarea:focus-visible,sel
 .imported-table td{overflow-wrap:anywhere}
 #reauthImportedList{margin-top:14px}
 #reauthImportSection h3{margin-top:0}
+
+.register-grid > .card {
+  min-width: 0;
+}
+
+.register-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+}
+
+#registerInput {
+  min-height: 96px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+#registerInput[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+
+.register-hint {
+  margin: 7px 0 0;
+  color: #5c7062;
+  font-size: 12px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+#registerInputHint[data-error="true"] {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.register-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px 12px;
+}
+
+#registerPrepared > .register-actions {
+  margin-top: 12px;
+}
+
+#registerPrepared > .form-actions {
+  margin-top: 16px;
+  padding-top: 16px;
+}
+
+.register-steps {
+  display: grid;
+  gap: 14px;
+  margin: 0 0 18px;
+  padding-left: 21px;
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.register-steps li::marker {
+  color: var(--green);
+  font-weight: 600;
+}
+
+.register-steps p {
+  margin: 3px 0 0;
+  color: #5c7062;
+}
+
+.register-inline {
+  min-height: 32px;
+}
+
+.register-history{margin-top:20px}
+.result-selection-bar{display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin:12px 0 16px;padding:12px 14px;border:1px solid var(--border);border-radius:9px;background:#f8fbf9}
+.result-selection-count,.result-selection-hint{font-size:12px;color:#5c7062;line-height:1.7}
+.result-selection-hint{margin:-5px 0 14px}
+.result-select{width:16px;height:16px;flex:0 0 16px;margin:2px 0 0;accent-color:var(--green);cursor:pointer}
+.result-select:disabled{cursor:not-allowed;opacity:.45}
+.result-select:focus-visible{outline:2px solid #92c6af;outline-offset:3px}
+.result-select-content{display:flex;align-items:flex-start;gap:11px;min-width:0}
+.result-select-content>div,.register-task-content{min-width:0;flex:1}
+.register-batch-heading .checkbox-label{font-weight:600}
+.register-task-select{display:flex;align-items:flex-start;gap:12px;min-width:0}
+@media(max-width:550px){.result-selection-bar{gap:10px;padding:12px}.result-selection-bar>.checkbox-label{flex-basis:100%}.result-selection-bar>.button{margin-left:auto}}
+.register-batch{border-top:1px solid var(--border);padding:18px 0}
+.register-batch:first-child{border-top:0}
+.register-batch-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px}
+.register-task{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px 16px;padding:14px 0;border-top:1px solid #e6ece7}
+.register-task-email{font-size:14px;overflow-wrap:anywhere;font-weight:600}
+.register-task p{margin:6px 0 0;font-size:13px;line-height:1.7;color:#5c7062;overflow-wrap:anywhere}
+.register-task-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+#registerForm details summary{cursor:pointer;font-size:13px;margin-bottom:12px}
+#registerResultText{margin:12px 0}
+@media(max-width:550px){.register-task{grid-template-columns:minmax(0,1fr)}.register-task-actions{justify-content:flex-start}}
+
+@media (max-width: 550px) {
+  .sidebar .nav-item {
+    flex-direction: column;
+    gap: 3px;
+    padding: 8px 3px;
+    white-space: nowrap;
+  }
+}
+
+@media (max-width: 450px) {
+  .sidebar .brand > span:last-child {
+    display: none;
+  }
+}

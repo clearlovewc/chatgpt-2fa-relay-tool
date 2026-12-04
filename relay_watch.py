@@ -39,10 +39,11 @@ def _empty_state():
 
 
 class RelayWatchManager:
-    def __init__(self, history, desk, reauth=None, admission_gate=None, *, clock=time.time):
+    def __init__(self, history, desk, reauth=None, admission_gate=None, *, clock=time.time, external_busy=None):
         self._history, self._desk, self._reauth = history, desk, reauth
         self._gate = admission_gate if admission_gate is not None else threading.Lock()
         self._clock = clock
+        self._external_busy = external_busy or (lambda: False)
         self._condition = threading.Condition()
         self._state = _empty_state()
         self._worker = None
@@ -192,7 +193,7 @@ class RelayWatchManager:
     def _busy(self):
         rotation = self._history.snapshot()
         return ((rotation and rotation.get('status') == 'running') or self._reauth.is_active()
-                or self._desk.has_active_login())
+                or self._desk.has_active_login() or self._external_busy())
 
     def _run(self):
         while True:

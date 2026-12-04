@@ -43,13 +43,43 @@ STAGES = {
 }
 
 SESSION_CLEANUP_MESSAGES = {
+    "rechecking": "退出响应已返回，正在直接核对官网会话状态。",
+    "list_stale": "官网已确认没有异地会话，页面列表尚未更新。",
     "opening": "正在打开活动会话并核对当前会话的地点。",
     "revoking": "正在逐个退出不同地点的会话。",
     "checking": "正在当前页面核对是否还有不同地点的会话。",
+    "classifying": "正在按当前会话的城市／地区筛选，自动保留同地点并退出其他地点的会话。",
     "complete": "当前会话已保留，已确认没有剩余的不同地点会话。",
 }
 SESSION_CLEANUP_PENDING = "新 2FA 已验证并加密保存，会话清理尚未完成。可查看新密钥并继续原任务。"
 SESSION_CLEANUP_RESUME = "正在用已保存的新密钥登录，只继续会话清理。"
+SESSION_LIST_ISSUES = {
+    "session_list_missing": "新 2FA 已验证并保存。工具未能完整读取活动会话列表，会话清理尚未确认。",
+    "session_row_ambiguous": "新 2FA 已验证并保存。工具在活动会话列表中遇到无法识别的设备记录，会话清理尚未确认。",
+    "current_session_missing": "新 2FA 已验证并保存。工具在活动会话列表中未找到当前会话标记，会话清理尚未确认。",
+    "current_session_ambiguous": "新 2FA 已验证并保存。工具无法在活动会话列表中确定哪一行是当前会话，会话清理尚未确认。",
+    "session_location_mismatch": "新 2FA 已验证并保存。官网页面和服务端显示的设备数量或地点不一致，会话清理尚未确认。",
+    "session_location_unavailable": "新 2FA 已验证并保存。至少一条会话缺少可核对的地点。",
+    "session_location_ambiguous": "新 2FA 已验证并保存。工具无法确定设备记录对应的地点。",
+    "session_readback_unavailable": "新 2FA 已验证并保存。工具暂时无法从官网核对完整的会话列表。",
+    "session_readback_failed": "新 2FA 已验证并保存。官网未返回可用于复查的会话列表。",
+    "current_session_changed": "新 2FA 已验证并保存。复查时当前会话发生变化，会话清理尚未确认。",
+    "account_not_confirmed": "新 2FA 已验证并保存。工具无法确认官网窗口仍登录本次账号，会话清理尚未确认。",
+    "session_review_closed": "新 2FA 已验证并保存。官网窗口在设备核对完成前已关闭，可继续原批次。",
+    "session_review_pending": "新 2FA 已验证并保存。设备核对结束时仍未确认只剩同地点会话。可查看新密钥，或继续原批次核对。",
+    "session_action_unavailable": "新 2FA 已验证并保存。异地会话的退出按钮不可用，会话清理尚未完成。",
+    "remaining_sessions": "新 2FA 已验证并保存。官网复查仍有不同地点的会话，会话清理尚未完成。",
+    "logout_request_failed": "新 2FA 已验证并保存。官网未接受本次退出会话请求，会话清理尚未完成。",
+    "logout_response_not_confirmed": "新 2FA 已验证并保存。点击退出会话后未收到成功确认，会话清理尚未完成。",
+    "logout_not_confirmed": "新 2FA 已验证并保存。已收到退出响应，但页面列表未及时更新，尚未核对官网实际状态。",
+}
+
+
+def session_list_issue(diagnostic: object) -> str | None:
+    if not isinstance(diagnostic, dict) or diagnostic.get("stage") != "session_cleanup":
+        return None
+    reason = diagnostic.get("reason")
+    return SESSION_LIST_ISSUES.get(reason) if isinstance(reason, str) else None
 
 
 BROWSER_COOKIES_SEEN = "浏览器已收到登录标记，账号身份仍待核对。"
@@ -120,7 +150,7 @@ def safe_diagnostic(exc: BaseException) -> dict:
             for key in ("stage", "reason"):
                 value = source.get(key)
                 if isinstance(value, str) and re.fullmatch(r"[a-z_]{1,40}", value):
-                    diagnostic[key] = value
+                    diagnostic.setdefault(key, value)
             status = source.get("status_code")
             if type(status) is int and 100 <= status <= 599:
                 diagnostic["http_status"] = status
@@ -371,9 +401,10 @@ async def rotate_account(
                     if not session_cleanup_confirmed(outcome):
                         raise ToolError(SESSION_CLEANUP_PENDING)
                 except Exception as exc:
+                    diagnostic = safe_diagnostic(exc)
                     persist("sessions_pending", attempt_status="error",
-                            sessions_cleanup_diagnostic=safe_diagnostic(exc))
-                    raise ToolError(SESSION_CLEANUP_PENDING) from exc
+                            sessions_cleanup_diagnostic=diagnostic)
+                    raise ToolError(session_list_issue(diagnostic) or SESSION_CLEANUP_PENDING) from exc
                 summary = {key: outcome[key] for key in ("current_preserved", "remaining", "revoked")}
                 persist("verified", sessions_cleanup=summary)
                 event(SESSION_CLEANUP_MESSAGES["complete"])

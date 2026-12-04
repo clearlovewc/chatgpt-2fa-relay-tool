@@ -2,10 +2,14 @@
   'use strict';
   const byId = (id) => document.getElementById(id);
   const ids = ['workspaceNav','historyNav','relayNav','workspaceView','historyView','relayView','breadcrumbCurrent','sidebarNoteTitle','sidebarNoteText','footerNote','connectionStatus','connectionText','connectionNotice','connectionNoticeText','reconnectButton','refreshButton','accountForm','accountInput','accountCount','toggleInput','systemProxy','browserLogin','skipHistoryConfirmation','preferenceStatus','formError','startButton','startButtonText','batchBadge','batchSummary','countTotal','countSuccess','countPending','countError','progressIndicator','progressMessage','resumeBox','resumeButton','batchTableWrap','batchRows','confirmationBox','confirmationCount','confirmationHint','selectAllPending','confirmationList','confirmButton','skipButton','logSection','logAccount','followButton','logViewport','emptyLogs','eventLog','resultBadge','resultEmpty','resultContent','resultSummary','resultInput','toggleResult','resultContext','copyButton','downloadButton','batchResultsButton','lastResultButton','historyFilterForm','historySearch','historyStatus','historyMessage','historyRows','historyPageInfo','historyPrev','historyNext','refreshHistoryButton','recordDialog','recordDialogMeta','closeDialogButton','historyResultInput','toggleHistoryResult','copyHistoryResult','downloadHistoryResult','toast'];
-  ids.push('logoutOtherSessions','sessionCleanupHint');
+  ids.push('logoutOtherSessions','sessionCleanupHint','registerNav','registerView');
+  ids.push('batchResultSelection','batchSelectAllResults','batchSelectedResultsCount','batchReadSelectedResults','batchClearResultSelection',
+    'historySelectAllResults','historySelectedResultsCount','historyReadSelectedResults','historyClearResultSelection');
   const ui = Object.fromEntries(ids.map(id => [id, byId(id)]));
+  const sidebarBottom = document.querySelector('.sidebar-bottom');
   const state = { token:'', ready:false, connected:false, batch:null, submitting:false, actionPending:false, settingSaving:false, savedPreference:false, hasLast:false, resultLoading:false, result:'', historyResult:'', selectedPending:new Set(), selectedRecord:null, followActive:true, tableSignature:'', pendingSignature:'', logSignature:'', view:'workspace', pollTimer:null, polling:false, booting:false, uncertain:null, uncertainChecks:0, historyLoading:false, historyOffset:0, historyLimit:30, historyTotal:0, historyRequest:0, toastTimer:null };
   state.cleanupSupported=false;
+  let batchSelection,historySelection;
   const statuses = {queued:'排队中',running:'处理中',waiting_confirmation:'待确认',success:'成功',error:'未完成',skipped:'已跳过',interrupted:'已中断'};
   const stageLabels = {initialized:'尚未修改',change_started:'修改状态待确认',old_disabled:'旧密钥已关闭',enrolled:'新密钥已保存',activated:'已激活，待验证',sessions_pending:'新密钥已验证，会话待清理',verified:'新密钥验证通过'};
   class ApiError extends Error { constructor(message,status=0,outcome,accountId){super(message);this.status=status;this.outcome=outcome;this.accountId=accountId;} }
@@ -29,12 +33,13 @@
   }
   function controls(){
     relayView?.setOnline(ready());
+    registrationView?.setOnline(ready());
     const blocked=!ready()||working()||state.settingSaving;
     ui.logoutOtherSessions.disabled=blocked||activeBatch()||!state.cleanupSupported;
     const cleanupUpgrade = batchNeedsCleanupUpgrade();
     const upgradeHint = cleanupUpgrade
-      ? '本批次包含会话清理。请重启本机工具并刷新网页，再继续。'
-      : '请重启本机工具并刷新网页，以加载按地点清理会话的功能。当前可以正常更换 2FA。';
+      ? '本批次包含会话清理。请重启本机工具并刷新网页，加载活动会话核对功能后继续。'
+      : '请重启本机工具并刷新网页，以加载活动会话核对功能。';
     text(ui.sessionCleanupHint, state.cleanupSupported
       ? '默认关闭。开启后，新 2FA 验证通过才按活动会话显示的城市／地区保留同地点会话，退出其他地点。此选择随批次保存。'
       : upgradeHint);
@@ -55,6 +60,7 @@
     ui.historyNext.disabled=!ready()||state.historyLoading||state.historyOffset+state.historyLimit>=state.historyTotal;
     ui.refreshHistoryButton.disabled=!ready()||state.historyLoading;
     document.querySelectorAll('[data-result-id]').forEach(button=>{button.disabled=!ready()||state.resultLoading;});
+    batchSelection?.controls();historySelection?.controls();
   }
   async function request(path,{method='GET',body,bootstrap=false,timeout=15000}={}){
     const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),timeout);
@@ -68,14 +74,15 @@
   }
   function toggleMask(field,button,label){const visible=field.classList.contains('secret-masked');field.classList.toggle('secret-masked',!visible);button.setAttribute('aria-pressed',String(visible));button.setAttribute('aria-label',`${visible?'隐藏':'显示'}${label}`);}
   function resetMask(field,button,label){field.classList.add('secret-masked');button.setAttribute('aria-pressed','false');button.setAttribute('aria-label',`显示${label}`);}
-  function clearResult(){state.result='';ui.resultInput.value='';resetMask(ui.resultInput,ui.toggleResult,'完整结果');ui.resultContent.hidden=true;ui.resultEmpty.hidden=false;ui.resultBadge.hidden=true;controls();}
+  function clearResult(){state.result='';ui.resultInput.value='';resetMask(ui.resultInput,ui.toggleResult,'完整结果');ui.resultContent.hidden=true;ui.resultEmpty.hidden=false;ui.resultBadge.hidden=true;text(ui.resultEmpty.querySelector('h3'),'每条结果都会保留');text(ui.resultEmpty.querySelector('p'),'完成的账号可以单独查看，也可以一次导出本批成功结果。');controls();}
   function showResult(line,{summary='已读取成功结果',history=false,cleanupPending=false,context='结果已保存到本机历史记录。'}={}){
     if(typeof line!=='string'||!line.trim())throw new ApiError('没有可读取的成功结果。');
     state.result=line.trim();ui.resultInput.value=state.result;resetMask(ui.resultInput,ui.toggleResult,'完整结果');ui.resultEmpty.hidden=true;ui.resultContent.hidden=false;ui.resultBadge.hidden=false;ui.resultBadge.className=`badge ${history?'history':'success'}`;text(ui.resultBadge,history?'历史结果':'已验证');text(ui.resultSummary,summary);text(ui.resultContext,context);if(!cleanupPending)state.hasLast=true;if(cleanupPending){ui.resultBadge.className='badge history';text(ui.resultBadge,'会话待清理');}text(byId('resultTitle'),cleanupPending?'新密钥（会话待清理）':'成功结果');controls();
   }
   function badge(status){const node=document.createElement('span');node.className=`badge ${status==='success'?'success':status==='error'||status==='interrupted'?'error':status==='waiting_confirmation'?'history':status==='running'?'running':'neutral'}`;node.textContent=statuses[status]||'状态未知';return node;}
   function actionButton(label,callback,{resultId}={}){const button=document.createElement('button');button.type='button';button.className='text-button table-action';button.textContent=label;if(resultId)button.dataset.resultId=resultId;button.addEventListener('click',callback);return button;}
-  function accountCell(record){const cell=document.createElement('td');const email=document.createElement('strong');email.className='record-email';email.textContent=record.email||'—';const detail=document.createElement('small');detail.className='record-detail';detail.textContent=record.has_history?'已有历史记录':'首次处理';cell.append(email,detail);return cell;}
+  function accountCell(record,selection){const cell=document.createElement('td');const email=document.createElement('strong');email.className='record-email';email.textContent=record.email||'—';const detail=document.createElement('small');detail.className='record-detail';detail.textContent=record.has_history?'已有历史记录':'首次处理';
+    if(selection){const content=document.createElement('div');content.append(email,detail);const wrap=document.createElement('div');wrap.className='result-select-content';wrap.append(selection.checkbox(record),content);cell.append(wrap);}else cell.append(email,detail);return cell;}
   // Old history stores the original wording from before identity was checked separately.
   function progressText(message, running = false) {
     if (message === '浏览器登录已完成，正在核对账号身份。') {
@@ -87,14 +94,31 @@
     }
     return message || '';
   }
-  function statusCell(record){const cell=document.createElement('td');cell.append(badge(record.status));const message=document.createElement('small');message.className='record-detail';message.textContent=progressText(record.message, record.status === 'running')||stageLabels[record.stage]||'';cell.append(message);return cell;}
+  function waitingForSessionReview(record) {
+    return record?.status === 'interrupted' && record.cleanup_pending === true && record.has_result === true;
+  }
+  function statusCell(record) {
+    const cell = document.createElement('td');
+    const label = badge(record.status);
+    if (waitingForSessionReview(record)) {
+      label.className = 'badge history';
+      label.textContent = '会话待清理';
+    }
+    const message = document.createElement('small');
+    message.className = 'record-detail';
+    message.textContent = progressText(record.message, record.status === 'running') || stageLabels[record.stage] || '';
+    cell.append(label, message);
+    return cell;
+  }
   function renderBatchTable(batch){
     const items=batch?.items||[];ui.batchTableWrap.hidden=!items.length;
+    ui.batchResultSelection.hidden=!items.length;batchSelection.update(items);
     const signature=JSON.stringify(items.map(item=>[item.id,item.email,item.status,item.stage,item.message,item.has_history,item.has_result,item.cleanup_pending]));
     if(signature===state.tableSignature)return;state.tableSignature=signature;
     const fragment=document.createDocumentFragment();
-    for(const item of items){const row=document.createElement('tr');row.dataset.recordId=item.id;row.append(accountCell(item),statusCell(item));const actions=document.createElement('td');const wrap=document.createElement('div');wrap.className='table-actions';wrap.append(actionButton('进度',()=>{state.selectedRecord=item.id;state.followActive=false;renderLog();}));if(item.has_result)wrap.append(actionButton(item.cleanup_pending?'查看新密钥':'查看结果',()=>readRecord(item,false),{resultId:item.id}));actions.append(wrap);row.append(actions);fragment.append(row);}
+    for(const item of items){const row=document.createElement('tr');row.dataset.recordId=item.id;row.append(accountCell(item,batchSelection),statusCell(item));const actions=document.createElement('td');const wrap=document.createElement('div');wrap.className='table-actions';wrap.append(actionButton('进度',()=>{state.selectedRecord=item.id;state.followActive=false;renderLog();}));if(item.has_result)wrap.append(actionButton(item.cleanup_pending?'查看新密钥':'查看结果',()=>readRecord(item,false),{resultId:item.id}));actions.append(wrap);row.append(actions);fragment.append(row);}
     ui.batchRows.replaceChildren(fragment);
+    batchSelection.controls();
   }
   function renderConfirmation(){
     const items=pendingItems();ui.confirmationBox.hidden=!items.length;text(ui.confirmationCount,`${items.length} 个待确认`);
@@ -122,13 +146,19 @@
   }
   function renderBatch(batch){
     const changed=(batch?.id||null)!==(state.batch?.id||null);const oldStatus=state.batch?.status;
-    if(changed){clearResult();state.selectedPending.clear();state.pendingSignature='';state.tableSignature='';state.logSignature='';state.followActive=true;}
+    if(changed){clearResult();batchSelection.reset();state.selectedPending.clear();state.pendingSignature='';state.tableSignature='';state.logSignature='';state.followActive=true;}
     if(batch&&batch.status!=='completed')ui.logoutOtherSessions.checked=batch.logout_other_sessions===true;
     state.batch=batch||null;const status=batch?.status||'idle';const labels={idle:'等待开始',running:'处理中',waiting_confirmation:'等待确认',completed:'本批次结束',interrupted:'已中断'};
-    text(ui.batchBadge,labels[status]||'状态待确认');ui.batchBadge.className=`badge ${status==='running'?'running':status==='waiting_confirmation'?'history':status==='interrupted'?'error':status==='completed'?'success':'neutral'}`;
+    const onlyRecord = batch?.items?.length === 1 ? batch.items[0] : null;
+    const reviewPending = status === 'interrupted' && waitingForSessionReview(onlyRecord);
+    text(ui.batchBadge, reviewPending ? '会话待清理' : labels[status] || '状态待确认');
+    const badgeStyles = {running:'running', waiting_confirmation:'history', interrupted:'error', completed:'success'};
+    ui.batchBadge.className = 'badge ' + (reviewPending ? 'history' : badgeStyles[status] || 'neutral');
     ui.batchSummary.hidden=!batch;const counts=batch?.counts||{};text(ui.countTotal,counts.total||0);text(ui.countSuccess,counts.success||0);text(ui.countPending,counts.waiting_confirmation||0);text(ui.countError,(counts.error||0)+(counts.interrupted||0));
     const fallback={idle:'粘贴多条账号后，点击“开始批量更换”。',running:'正在按顺序处理账号，成功结果会逐条保存。',waiting_confirmation:'新账号已处理完，请确认是否再次更换已有记录的账号。',completed:'本批次已结束。成功结果已保存，其他账号的具体状态可在列表中查看。',interrupted:'本批次中途停止，点击继续可按保存记录处理未完成项。'};
-    text(ui.progressMessage,batch?.message||fallback[status]||fallback.idle);ui.progressIndicator.className=`progress-indicator ${status==='running'?'running':status==='interrupted'?'error':status==='completed'?'success':''}`;ui.resumeBox.hidden=status!=='interrupted';
+    const activeCleanup = status === 'running' && batch.items.find(item => item.status === 'running' && item.stage === 'sessions_pending');
+    const pendingDetails = activeCleanup ? progressText(activeCleanup.message, true) : reviewPending ? onlyRecord.message : '';
+    text(ui.progressMessage,pendingDetails||batch?.message||fallback[status]||fallback.idle);ui.progressIndicator.className=`progress-indicator ${status==='running'?'running':status==='interrupted'?'error':status==='completed'?'success':''}`;ui.resumeBox.hidden=status!=='interrupted';
     renderBatchTable(batch);renderConfirmation();renderLog();controls();
     if(state.view==='history'&&(changed||oldStatus!==status)&&!state.historyLoading)loadHistory();
   }
@@ -155,10 +185,11 @@
     if(state.booting)return;state.booting=true;clearTimeout(state.pollTimer);
     try{
       const data=await request('/api/bootstrap',{bootstrap:true});
+      registrationView?.setCapability(data.registration_version);
       if(data.app!=='chatgpt-2fa-local-web'||data.api_version!==2){relayView?.setCapability(false);state.token='';state.ready=false;connection(false,'本地服务需要完成更新。请在服务更新后刷新页面。');ui.reconnectButton.hidden=true;ui.refreshButton.hidden=false;return;}
       if(typeof data.token!=='string'||!data.token)throw new ApiError('页面会话尚未准备好，请重新连接。');
       if(state.token&&state.token!==data.token)relayView?.resetSession();
-      state.cleanupSupported=Number.isInteger(data.session_cleanup_version)&&data.session_cleanup_version>=3;if(!state.cleanupSupported)ui.logoutOtherSessions.checked=false;
+      state.cleanupSupported=Number.isInteger(data.session_cleanup_version)&&data.session_cleanup_version>=5;if(!state.cleanupSupported)ui.logoutOtherSessions.checked=false;
       state.token=data.token;state.ready=true;relayView?.setCapability(data.relay_oauth===true,data.relay_settings_version,data.relay_login_version,data.relay_saved_sites_version,data.relay_reauth_version,data.relay_watch_version,data.relay_import_version);state.hasLast=Boolean(data.has_last_result);state.savedPreference=data.settings?.skip_history_confirmation===true;ui.skipHistoryConfirmation.checked=state.savedPreference;connection(true);renderBatch(data.batch);reconcileUncertain();if(state.view==='history')loadHistory();
     }catch(error){state.token='';state.ready=false;connection(false,error.message);}
     finally{state.booting=false;controls();if(activeBatch()||state.uncertain||!state.connected)schedulePoll(state.connected?1200:3000);}
@@ -198,6 +229,38 @@
       else if(state.batch?.id===batchId)showResult(data.line,{summary:data.cleanup_pending?'新密钥已验证，会话清理尚未完成':`已读取 ${record.email} 的成功结果`,cleanupPending:data.cleanup_pending===true,context:data.cleanup_pending?'可复制新密钥。点击继续未完成批次，只继续清理会话，不再次更换 2FA。':'这是本条任务已经验证并保存的结果。读取不会再次修改账号。'});
     }catch(error){toast(error.message);}finally{state.resultLoading=false;controls();}
   }
+  async function readSelectedRecords(records,inHistory){
+    if(!ready()||state.resultLoading||!records.length)return;
+    state.resultLoading=true;
+    const batchId=state.batch?.id;
+    if(inHistory){state.historyResult='';ui.historyResultInput.value='';if(ui.recordDialog.open)ui.recordDialog.close();text(ui.historyMessage,'正在读取所选结果…');}
+    else clearResult();
+    controls();
+    try{
+      const outcome=await window.readSelectedResults(records,async record=>{
+        const data=await request(`/api/history/${encodeURIComponent(record.id)}/result`);
+        if(typeof data.line!=='string'||!data.line.trim())throw new ApiError('这条记录尚无已验证结果。');
+        return data;
+      });
+      const summary=window.selectedResultsSummary(outcome);
+      const pending=outcome.entries.filter(entry=>entry.data.cleanup_pending===true).length;
+      const note='每行一条，可一起复制或下载。'+(pending?`其中 ${pending} 条新密钥已验证，但会话清理尚未完成；读取不会继续清理。`:'这些结果已经验证并保存，读取不会再次修改账号。');
+      if(inHistory)text(ui.historyMessage,summary);
+      else if(state.batch?.id===batchId)text(ui.resultContext,summary);
+      if(outcome.entries.length){
+        const lines=outcome.entries.map(entry=>entry.data.line.trim()).join('\n');
+        if(inHistory){
+          state.historyResult=lines;ui.historyResultInput.value=lines;resetMask(ui.historyResultInput,ui.toggleHistoryResult,'历史结果');
+          text(byId('recordDialogTitle'),pending?'所选历史结果（含会话待清理）':'所选历史结果');
+          text(ui.recordDialogMeta,summary);text(ui.recordDialog.querySelector('.dialog-note'),note);
+          if(!ui.recordDialog.open)ui.recordDialog.showModal();
+        }else if(state.batch?.id===batchId)showResult(lines,{summary,cleanupPending:pending>0,context:note});
+      }
+      toast(outcome.errors.length?`已读取 ${outcome.entries.length} 条，${outcome.errors.length} 条失败，勾选已保留。`:`已读取 ${outcome.entries.length} 条所选结果。`);
+      if(!inHistory&&state.batch?.id===batchId&&!outcome.entries.length){text(ui.resultEmpty.querySelector('h3'),'所选结果暂未读取成功');text(ui.resultEmpty.querySelector('p'),summary);}
+    }catch(error){if(inHistory)text(ui.historyMessage,error.message);toast(error.message);}
+    finally{state.resultLoading=false;controls();}
+  }
   ui.batchResultsButton.addEventListener('click',async()=>{
     if(!ready()||state.resultLoading||!state.batch?.counts?.success)return;state.resultLoading=true;controls();const batchId=state.batch.id;
     try{const data=await request(`/api/batches/${encodeURIComponent(batchId)}/results`);if(state.batch?.id===batchId)showResult(data.line,{summary:`已读取本批 ${data.count||0} 条成功结果`,context:'仅包含已经通过新密钥登录验证的账号，每行一条。其他状态可在批次列表和历史中查看。'});}catch(error){toast(error.message);}finally{state.resultLoading=false;controls();}
@@ -207,12 +270,17 @@
     try{const data=await request('/api/result/latest');if((state.batch?.id||null)===batchId)showResult(data.line,{summary:'已读取最近保存的单条结果',history:true,context:'这是之前保存的结果，本次读取不会再次修改账号。'});}catch(error){toast(error.message);}finally{state.resultLoading=false;controls();}
   });
   function renderHistory(records){
+    historySelection.update(records,{replace:false});
     const fragment=document.createDocumentFragment();
-    for(const record of records){const row=document.createElement('tr');const account=accountCell(record);account.querySelector('.record-detail').textContent=dateText(record.finished_at||record.started_at||record.created_at);const mode=document.createElement('td');mode.textContent=record.has_history?'再次处理':'首次处理';const status=statusCell(record);const actions=document.createElement('td');if(record.has_result)actions.append(actionButton(record.cleanup_pending?'查看新密钥':'查看结果',()=>readRecord(record,true),{resultId:record.id}));else{const note=document.createElement('span');note.className='record-muted';note.textContent='暂无已验证结果';actions.append(note);}if(record.has_result&&record.email)actions.append(actionButton('重授权',()=>openReauthForRecord(record)));row.append(account,mode,status,actions);fragment.append(row);}
+    for(const record of records){const row=document.createElement('tr');row.dataset.recordId=record.id;const account=accountCell(record,historySelection);account.querySelector('.record-detail').textContent=dateText(record.finished_at||record.started_at||record.created_at);const mode=document.createElement('td');mode.textContent=record.has_history?'再次处理':'首次处理';const status=statusCell(record);const actions=document.createElement('td');if(record.has_result)actions.append(actionButton(record.cleanup_pending?'查看新密钥':'查看结果',()=>readRecord(record,true),{resultId:record.id}));else{const note=document.createElement('span');note.className='record-muted';note.textContent='暂无已验证结果';actions.append(note);}if(record.has_result&&record.email)actions.append(actionButton('重授权',()=>openReauthForRecord(record)));row.append(account,mode,status,actions);fragment.append(row);}
     ui.historyRows.replaceChildren(fragment);
+    historySelection.controls();
   }
   async function loadHistory(){
-    if(!ready())return;const requestId=++state.historyRequest;state.historyLoading=true;text(ui.historyMessage,'正在读取历史记录…');controls();
+    if(!ready())return;
+    const filter=JSON.stringify([ui.historySearch.value.trim(),ui.historyStatus.value]);
+    if(state.historyFilter!==filter){historySelection.reset();state.historyOffset=0;state.historyFilter=filter;}
+    const requestId=++state.historyRequest;state.historyLoading=true;text(ui.historyMessage,'正在读取历史记录…');controls();
     const params=new URLSearchParams({q:ui.historySearch.value.trim(),status:ui.historyStatus.value,offset:String(state.historyOffset),limit:String(state.historyLimit)});
     try{const data=await request(`/api/history?${params}`);if(requestId!==state.historyRequest)return;const records=Array.isArray(data.records)?data.records:[];state.historyTotal=Number(data.total)||0;renderHistory(records);text(ui.historyMessage,records.length?'记录保存在本机，刷新页面后仍可查询。':'当前条件下没有历史记录。');text(ui.historyPageInfo,state.historyTotal?`第 ${state.historyOffset+1}–${Math.min(state.historyOffset+records.length,state.historyTotal)} 条，共 ${state.historyTotal} 条`:'0 条记录');}
     catch(error){if(requestId===state.historyRequest){text(ui.historyMessage,error.message);renderHistory([]);}}
@@ -224,8 +292,14 @@
     relayView?.fromHistory(record);
   }
   function switchView(){
-    state.view=location.hash==='#history'?'history':location.hash==='#relay'?'relay':'workspace';
-    const views=[['workspace',ui.workspaceView,ui.workspaceNav,'批量更换'],['history',ui.historyView,ui.historyNav,'历史记录'],['relay',ui.relayView,ui.relayNav,'中转站上号']];
+    const views=[
+      ['workspace',ui.workspaceView,ui.workspaceNav,'批量更换'],
+      ['history',ui.historyView,ui.historyNav,'历史记录'],
+      ['relay',ui.relayView,ui.relayNav,'中转站上号'],
+    ];
+    if(ui.registerView&&ui.registerNav)views.push(['register',ui.registerView,ui.registerNav,'设置密码与 2FA']);
+    const selectedView=views.find(([key])=>location.hash===`#${key}`)??views[0];
+    state.view=selectedView[0];
     for(const [key,panel,nav,label] of views){
       const current=state.view===key;
       panel.hidden=!current;
@@ -233,15 +307,22 @@
       if(current){nav.setAttribute('aria-current','page');text(ui.breadcrumbCurrent,label);}
       else nav.removeAttribute('aria-current');
     }
-    const inRelay=state.view==='relay';
-    relayView?.setVisible(inRelay);
-    text(ui.sidebarNoteTitle,inRelay?'自动登录与入站':'进度与结果自动保存');
-    text(ui.sidebarNoteText,inRelay?'三段账号信息用于自动登录，授权回调自动接收。':'每一次更换都有记录，刷新后也能继续查看。');
-    text(ui.footerNote,inRelay?'队列仅在本页保留':'记录保存在本机，完整结果按需查看');
+    relayView?.setVisible(state.view==='relay');
+    registrationView?.setVisible(state.view==='register');
+    const notes={
+      workspace:['进度与结果自动保存','每一次更换都有记录，刷新后也能继续查看。','记录保存在本机，完整结果按需查看'],
+      relay:['自动登录与入站','三段账号信息用于自动登录，授权回调自动接收。','队列仅在本页保留'],
+      register:['账号设置进度自动保存','每行邮箱----URL，通过邮件验证设置密码与 2FA。','资料加密保存在本机，成功结果可随时读取'],
+    };
+    const [noteTitle,noteText,footerNote]=notes[state.view]??notes.workspace;
+    text(ui.sidebarNoteTitle,noteTitle);
+    text(ui.sidebarNoteText,noteText);
+    text(ui.footerNote,footerNote);
+    sidebarBottom.hidden=state.view==='register';
     if(state.view==='history')loadHistory();
   }
-  ui.historyFilterForm.addEventListener('submit',event=>{event.preventDefault();state.historyOffset=0;loadHistory();});
-  ui.historyStatus.addEventListener('change',()=>{state.historyOffset=0;loadHistory();});
+  ui.historyFilterForm.addEventListener('submit',event=>{event.preventDefault();historySelection.reset();state.historyOffset=0;loadHistory();});
+  ui.historyStatus.addEventListener('change',()=>{historySelection.reset();state.historyOffset=0;loadHistory();});
   ui.refreshHistoryButton.addEventListener('click',()=>loadHistory());
   ui.historyPrev.addEventListener('click',()=>{state.historyOffset=Math.max(0,state.historyOffset-state.historyLimit);loadHistory();});
   ui.historyNext.addEventListener('click',()=>{if(state.historyOffset+state.historyLimit<state.historyTotal){state.historyOffset+=state.historyLimit;loadHistory();}});
@@ -260,5 +341,11 @@
   window.addEventListener('hashchange',switchView);window.addEventListener('online',()=>bootstrap());window.addEventListener('offline',()=>connection(false));
   document.addEventListener('visibilitychange',()=>{if(!document.hidden){if(activeBatch()||!state.connected||state.uncertain)schedulePoll(100);if(state.view==='history')loadHistory();}});
   const relayView=window.createRelayView?.({request,reconnect:bootstrap});
+  const registrationView=window.createRegistrationView?.({request,reconnect:bootstrap});
+  const resultSelection=(prefix,root,onRead)=>window.createResultSelection({root,
+    all:ui[`${prefix}SelectAllResults`],count:ui[`${prefix}SelectedResultsCount`],read:ui[`${prefix}ReadSelectedResults`],
+    clear:ui[`${prefix}ClearResultSelection`],enabled:()=>ready()&&!state.resultLoading&&(prefix!=='history'||!state.historyLoading),onRead});
+  batchSelection=resultSelection('batch',ui.batchRows,records=>readSelectedRecords(records,false));
+  historySelection=resultSelection('history',ui.historyRows,records=>readSelectedRecords(records,true));
   switchView();updateCount();bootstrap();
 })();

@@ -4,6 +4,7 @@ import hashlib
 from pathlib import Path
 import sys
 import tempfile
+import threading
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -13,7 +14,7 @@ from private_state import save_private_state
 from relay_desk import RelayDesk
 from relay_sites import RelaySiteStore
 from web_tool import create_app
-from local_tool import parse_line, SESSION_CLEANUP_PENDING
+from local_tool import parse_line, SESSION_CLEANUP_MESSAGES, SESSION_CLEANUP_PENDING, STAGES
 
 OLD = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
 NEW = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
@@ -25,6 +26,7 @@ async def main():
         root = Path(folder)
         calls = []
         finish = False
+        cleanup_seen = threading.Event()
         async def runner(line, **kwargs):
             email, password, old = parse_line(line)
             calls.append(kwargs["logout_other_sessions"])
@@ -33,7 +35,12 @@ async def main():
                 save_private_state(path, {"version": 1, "email": email, "password": password,
                     "old_secret": old, "operation_id": kwargs["operation_id"], "stage": "sessions_pending",
                     "enrollment": {"secret": NEW}, "sessions_cleanup_required": True})
-                return {"ok": False, "stage": "sessions_pending", "error": SESSION_CLEANUP_PENDING}
+                kwargs["event"](STAGES["sessions_pending"])
+                kwargs["event"](SESSION_CLEANUP_MESSAGES["classifying"])
+                if not await asyncio.to_thread(cleanup_seen.wait, 8):
+                    raise AssertionError("The automatic cleanup progress was never displayed")
+                return {"ok": False, "stage": "sessions_pending", "error": SESSION_CLEANUP_PENDING,
+                        "diagnostic": {"stage": "session_cleanup", "reason": "session_list_missing"}}
             return {"ok": True, "stage": "verified", "line": "----".join((email, password, NEW)),
                     "sessions_cleanup_required": kwargs["logout_other_sessions"],
                     "sessions_cleanup": {"current_preserved": True, "remaining": 0, "revoked": 2} if kwargs["logout_other_sessions"] else None}
@@ -52,7 +59,7 @@ async def main():
                     return await route.abort()
                 response = await client.request(request.method, request.url, headers=await request.all_headers(), content=request.post_data_buffer)
                 if old_backend and request.method == "GET" and urlsplit(request.url).path == "/api/bootstrap":
-                    return await route.fulfill(status=200, json={**response.json(), "session_cleanup_version": 2})
+                    return await route.fulfill(status=200, json={**response.json(), "session_cleanup_version": 4})
                 headers = {k: v for k, v in response.headers.items() if k.lower() not in {"content-length", "content-encoding", "transfer-encoding"}}
                 await route.fulfill(status=response.status_code, headers=headers, body=response.content)
             await context.route("**/*", route_request)
@@ -70,7 +77,7 @@ async def main():
                 await expect(page.locator("#countSuccess")).to_have_text("1")
                 await expect(page.locator("#startButton")).to_be_enabled()
                 assert calls == [False]
-                print("PASS version 2 disables the new option while ordinary 2FA still works")
+                print("PASS prior backend disables the updated cleanup option")
                 old_backend = False
                 await page.reload()
                 await expect(option).to_be_enabled()
@@ -80,14 +87,19 @@ async def main():
                 await option.check()
                 await page.locator("#accountInput").fill("cleanup@example.test----fake-password----" + OLD)
                 await page.locator("#startButton").click()
+                await expect(page.locator("#progressMessage")).to_have_text(SESSION_CLEANUP_MESSAGES["classifying"])
+                cleanup_seen.set()
                 await expect(page.locator("#resumeButton")).to_be_visible()
                 await expect(page.locator("#countSuccess")).to_have_text("0")
+                await expect(page.locator("#batchBadge")).to_have_text("会话待清理")
+                await expect(page.locator("#progressMessage")).to_contain_text("未能完整读取活动会话列表")
+                await expect(page.locator("#batchRows")).to_contain_text("未能完整读取活动会话列表")
                 old_backend = True
                 await page.reload()
                 await expect(hint).to_contain_text("本批次包含会话清理")
                 await expect(page.locator("#resumeButton")).to_be_disabled()
                 assert calls == [False, True]
-                print("PASS pending cleanup cannot resume with version 2")
+                print("PASS pending cleanup cannot resume with outdated code")
                 old_backend = False
                 await page.reload()
                 await expect(option).to_be_checked()
@@ -111,7 +123,7 @@ async def main():
                 await expect(option).not_to_be_checked()
                 print("PASS resume retains chosen cleanup; a fresh completed-page load defaults off")
                 boot = (await client.get("api/bootstrap")).json()
-                assert boot["session_cleanup_version"] == 3
+                assert boot["session_cleanup_version"] == 5
                 headers = {"X-Local-Token": boot["token"]}
                 invalid = await client.post("api/batches", headers=headers, json={"lines": "validation@example.test----fake-password----" + OLD, "logout_other_sessions": "true"})
                 assert invalid.status_code == 422 and calls == [False, True, True]

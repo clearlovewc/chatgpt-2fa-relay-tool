@@ -26,7 +26,7 @@ _SNAPSHOT = r"""() => {
  const visible = e => {const r=e.getBoundingClientRect(),s=getComputedStyle(e);return r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.display!=='none';};
  const named = e => norm(e.innerText || e.getAttribute('aria-label'));
  const logout = e => /^(?:log\s*out|sign\s*out|退出登录|退出登入|登出)$/i.test(named(e));
- const current = s => /(?:\bcurrent session\b|\bthis session\b|当前会话|目前的工作階段|目前工作階段|當前會話)/i.test(s);
+ const current = s => /^(?:current session|this session|当前会话|目前的工作階段|目前工作階段|當前會話)$/i.test(s);
  const hasCurrent = e => [e,...e.querySelectorAll('*')].some(child=>visible(child)&&current(norm(child.innerText)));
  const headings=[...document.querySelectorAll('h1,h2,h3,[role="heading"]')].filter(e=>visible(e)&&/^(?:active sessions?|活动会话|活動工作階段|活動會話)$/i.test(named(e)));
  if(headings.length!==1)return {error:'session_list_missing'};
@@ -34,16 +34,23 @@ _SNAPSHOT = r"""() => {
  while(scope && !hasCurrent(scope))scope=scope.parentElement;
  if(!scope || scope===document.body || scope===document.documentElement)return {error:'current_session_missing'};
  const controls=[...scope.querySelectorAll('button,[role="button"]')].filter(e=>visible(e)&&logout(e));
+ // App names are arbitrary (including "Unknown app"). Locate each device by
+ // its metadata and its own logout action, never by a product-name allowlist.
+ const hasDetails = e => /[·•].*[·•]/.test(norm(e.innerText));
+ const details=[...scope.querySelectorAll('*')].filter(e=>visible(e)&&hasDetails(e)&&
+   ![...e.children].some(child=>visible(child)&&hasDetails(child)));
+ scope.querySelectorAll('[data-local-session-action]').forEach(e=>e.removeAttribute('data-local-session-action'));
  const rows=[];
+ const seen=new Set();
  for(const button of controls){
    let row=button.parentElement;
    while(row && row!==scope){
-     const label=norm(row.innerText);
      const actions=[...row.querySelectorAll('button,[role="button"]')].filter(e=>visible(e)&&logout(e));
-     if(actions.length===1 && /\b(?:ChatGPT|Codex)\b/i.test(label))break;
+     if(actions.length===1 && details.filter(detail=>row.contains(detail)).length===1)break;
      row=row.parentElement;
    }
-   if(!row || row===scope)return {error:'session_row_ambiguous'};
+   if(!row || row===scope || seen.has(row))return {error:'session_row_ambiguous'};
+   seen.add(row);
    const label=norm(row.innerText);
    if(label.length>1800)return {error:'session_row_ambiguous'};
    const index=rows.length;
@@ -52,6 +59,65 @@ _SNAPSHOT = r"""() => {
  }
  if(rows.filter(r=>r.current).length!==1)return {error:'current_session_ambiguous'};
  return {rows};
+}"""
+
+# This is an independent, read-only view of the list, including rows without buttons.
+_REVIEW_COUNTS = r"""place => {
+ const norm = s => (s || '').normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
+ const visible = e => !!e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
+ const children = e => [...e.children].filter(child => visible(child) && norm(child.innerText));
+ const headings = [...document.querySelectorAll('h1,h2,h3,[role="heading"]')].filter(e =>
+   visible(e) && /^(?:active sessions?|活动会话|活動工作階段|活動會話)$/.test(norm(e.innerText)));
+ if (headings.length !== 1) return null;
+ const current = /^(?:(?:current|this) session|当前会话|目前的工作階段|目前工作階段|當前會話)$/;
+ const hasCurrent = e => [e, ...e.querySelectorAll('*')].some(child => visible(child) && current.test(norm(child.innerText)));
+ let scope = headings[0].parentElement;
+ while (scope && !hasCurrent(scope)) scope = scope.parentElement;
+ if (!scope || scope === document.body || scope === document.documentElement) return null;
+ // Find the innermost text elements containing the current badge and each device's metadata.
+ const elements = [...scope.querySelectorAll('*')].filter(visible);
+ const innermost = matches => elements.filter(e =>
+   matches(norm(e.innerText)) && !children(e).some(child => matches(norm(child.innerText))));
+ const badges = innermost(text => current.test(text));
+ const details = innermost(text => /[·•].*[·•]/.test(text));
+ if (!badges.length || !details.length) return null;
+ const expected = (place || []).map(norm).join(', ');
+ const exactPlace = detail => {
+   const last = norm(detail.innerText).split(/[·•]/).at(-1).trim().replace(/\s*,\s*/g, ', ');
+   const badgesOrActions = /^(?:(?:current session|this session|当前会话|當前會話|目前的工作階段|目前工作階段|log\s*out|sign\s*out|退出登录|退出登入|登出)\s*)*$/;
+   return last.startsWith(expected) && badgesOrActions.test(last.slice(expected.length).trim());
+ };
+ const rowsMatch = rows => rows.length === details.length &&
+   rows.every(row => details.filter(detail => row.contains(detail)).length === 1);
+ for (const badge of badges) for (let list = badge.parentElement; list && list !== scope; list = list.parentElement) {
+   const rows = children(list);
+   if (!rowsMatch(rows) || !rows.some(row => row.contains(badge))) continue;
+   if (rows.filter(row => badges.some(marker => row.contains(marker))).length !== 1) return null;
+   // Help text can sit beside the list and mention the current session. Only
+   // device metadata/actions in a sibling indicate an omitted device.
+   let branch = list;
+   while (branch.parentElement && branch.parentElement !== scope) {
+     const siblings = children(branch.parentElement).filter(e => e !== branch);
+     if (siblings.some(e => details.some(detail => e.contains(detail)) ||
+         [...e.querySelectorAll('button,[role="button"]'), e].some(action =>
+           visible(action) && action.matches('button,[role="button"]') &&
+           /^(?:log\s*out|sign\s*out|退出登录|退出登入|登出)$/.test(norm(action.innerText || action.getAttribute('aria-label')))))) return null;
+     branch = branch.parentElement;
+   }
+   if (branch.parentElement !== scope) continue;
+   if (rows.length === 1) {
+     // Don't count a whole list wrapper as a single row if another card has no metadata.
+     let card = badge;
+     while (!card.contains(details[0])) card = card.parentElement;
+     while (card !== rows[0]) {
+       const siblings = children(card.parentElement).filter(e => e !== card);
+       if (siblings.some(e => !e.matches('button,[role="button"]'))) return null;
+       card = card.parentElement;
+     }
+   }
+   return {count: rows.length, samePlace: Boolean(expected) && details.every(exactPlace)};
+ }
+ return null;
 }"""
 
 
@@ -160,19 +226,22 @@ class _SessionReadback:
             pass
 
     async def bind(self, rows):
+        entries = await self.bind_visible_count(len(rows))
+        if (Counter(place for _row, place in self._row_locations(rows))
+                != Counter(item.location for item in entries)):
+            raise SessionCleanupError("session_location_mismatch")
+
+    async def bind_visible_count(self, count):
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
-            matching = [value for value in self.candidates.values() if len(value[1]) == len(rows)]
+            matching = [value for value in self.candidates.values() if len(value[1]) == count]
             if len(matching) == 1:
                 self.request, entries = matching[0]
                 current = next(item for item in entries if item.current)
                 self.current_id = current.identity
                 self.current_location = current.location
                 self._check_locations(entries)
-                if (Counter(place for _row, place in self._row_locations(rows))
-                        != Counter(item.location for item in entries)):
-                    raise SessionCleanupError("session_location_mismatch")
-                return
+                return entries
             if len(matching) > 1:
                 raise SessionCleanupError("session_readback_ambiguous")
             await asyncio.sleep(0.1)
@@ -238,6 +307,7 @@ class _SessionReadback:
         self._check_locations(entries)
         if any(item.location != self.current_location for item in entries):
             raise SessionCleanupError("remaining_sessions")
+        return len(entries)
 
     async def __aenter__(self):
         self.page.on("response", self._response)
@@ -376,14 +446,21 @@ async def open_active_sessions(page, *, timeout: float = 25) -> None:
     await page.goto("https://chatgpt.com/#settings/Security", wait_until="domcontentloaded", timeout=30000)
     deadline = time.monotonic() + timeout
     security_clicked = active_clicked = settings_clicked = False
+    list_error = "session_list_missing"
     while time.monotonic() < deadline:
         if not _official(page):
             raise SessionCleanupError("session_expired")
         try:
             await _snapshot(page)
             return
-        except SessionCleanupError:
-            pass
+        except SessionCleanupError as exc:
+            reason = exc.diagnostic["reason"]
+            if reason == "session_row_ambiguous":
+                # The list is open; preserve the actual parsing error.
+                raise
+            if reason != "session_list_missing":
+                # A later render can briefly hide the list. Keep the detail we actually observed.
+                list_error = reason
         if not active_clicked and await _click_named(page, _ACTIVE):
             active_clicked = True
         elif not security_clicked and await _click_named(page, _SECURITY):
@@ -391,7 +468,7 @@ async def open_active_sessions(page, *, timeout: float = 25) -> None:
         elif not settings_clicked and await _click_named(page, re.compile(r"^(?:settings|设置|設定)$", re.I)):
             settings_clicked = True
         await asyncio.sleep(0.3)
-    raise SessionCleanupError("session_list_missing")
+    raise SessionCleanupError(list_error)
 
 
 async def clear_other_sessions_on_page(page, *, email: str, log=lambda _text: None,
@@ -402,6 +479,7 @@ async def clear_other_sessions_on_page(page, *, email: str, log=lambda _text: No
     if readback is None:
         raise SessionCleanupError("session_readback_unavailable")
     await readback.bind(rows)
+    log("classifying")
     revoked = 0
     while True:
         others = readback.targets(rows)
@@ -410,12 +488,17 @@ async def clear_other_sessions_on_page(page, *, email: str, log=lambda _text: No
             # Keep the authenticated document. A reload here can introduce a
             # challenge after every logout has already been acknowledged.
             await _account_matches(page, email)
-            await readback.verify()
+            verified_count = await readback.verify()
             for _ in range(4):
                 await asyncio.sleep(0.2)
                 rows = await _snapshot(page)
                 if readback.targets(rows):
                     raise SessionCleanupError("remaining_sessions")
+            # A visible device without an action button is still part of the final list.
+            await _account_matches(page, email)
+            shown = await page.evaluate(_REVIEW_COUNTS, readback.current_location)
+            if not shown or not shown["samePlace"] or shown["count"] != verified_count:
+                raise SessionCleanupError("session_location_mismatch")
             return {"current_preserved": True, "remaining": 0, "revoked": revoked}
         if revoked >= 100:
             raise SessionCleanupError("session_limit")
@@ -477,7 +560,18 @@ async def clear_other_sessions_on_page(page, *, email: str, log=lambda _text: No
                     raise last_error
                 if not action.confirmed:
                     raise SessionCleanupError("logout_response_not_confirmed")
-                raise SessionCleanupError("logout_not_confirmed")
+                # An acknowledged logout can leave the existing React list stale.
+                # Confirm the complete native list in the same authenticated page;
+                # neither a successful response nor old DOM rows prove the outcome.
+                log("rechecking")
+                await _account_matches(page, email)
+                await readback.verify()
+                await asyncio.sleep(0.3)
+                await _account_matches(page, email)
+                await readback.verify()
+                log("list_stale")
+                return {"current_preserved": True, "remaining": 0,
+                        "revoked": revoked + len(others)}
 
 
 async def logout_other_sessions_with_session(*, session_data: dict, email: str,
