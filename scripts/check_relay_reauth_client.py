@@ -9,7 +9,9 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sys
+from threading import Barrier
 import unittest
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
@@ -137,6 +139,50 @@ def temporary(account_id, schedulable=True):
 
 
 class ReauthorizationClientChecks(unittest.TestCase):
+    def test_catalog_parallel_optional_reads_and_preserves_fallbacks(self):
+        client = FixtureRelay([])
+        groups = [{"id": 1, "name": "openai-default", "platform": "openai", "status": "active"}]
+        proxies = [
+            {"id": 9, "name": "proxy-one", "status": "active"},
+            {"id": 4, "name": "private.example.test", "host": "private.example.test", "status": "active"},
+            {"id": 5, "name": "proxy-disabled", "status": "disabled"},
+        ]
+        models = {"models": ["model-b", "invalid model", "model-a", "model-b"]}
+        expected_proxies = [{"id": 9, "name": "proxy-one"}, {"id": 4, "name": "代理 #4"}]
+        for failed in ("proxies", "models"):
+            with self.subTest(failed=failed):
+                started = Barrier(2, timeout=3)
+
+                def request(_path, operation):
+                    if operation == "groups":
+                        return groups
+                    started.wait()
+                    if operation == failed:
+                        raise _request_error(502, operation)
+                    return {"proxies": proxies, "models": models}[operation]
+
+                with patch.object(client, "_request", side_effect=request) as requests:
+                    result = client.catalog()
+                self.assertEqual(requests.call_args_list[0].args[1], "groups")
+                self.assertEqual(result["default_group"], {"id": 1, "name": "openai-default"})
+                self.assertEqual(result["default_group_id"], 1)
+                if failed == "proxies":
+                    self.assertEqual(result["proxies"], [])
+                    self.assertIn("无法读取代理列表", result["proxies_message"])
+                    self.assertEqual(result["models"], ["model-b", "model-a"])
+                    self.assertEqual(result["models_source"], "sub2api")
+                else:
+                    self.assertEqual(result["proxies"], expected_proxies)
+                    self.assertEqual(result["models"], [])
+                    self.assertEqual(result["models_source"], "manual")
+                    self.assertIn("无法读取模型候选", result["models_message"])
+
+        with patch.object(client, "_request", side_effect=_request_error(401, "groups")) as requests:
+            with self.assertRaises(RelayError) as error:
+                client.catalog()
+        self.assertEqual(error.exception.status, 401)
+        requests.assert_called_once_with("/groups/all?platform=openai", "groups")
+
     def test_active_quota_401_recovers_with_429_but_429_alone_is_not_reauthorized(self):
         client = FixtureRelay([
             account(1, status="active", schedulable=True, error_message="", rate_limit_reset_at=FUTURE.isoformat()),

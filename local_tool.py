@@ -9,12 +9,13 @@ import argparse
 import asyncio
 import base64
 import contextlib
+from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
-import io
 import json
 import logging
+import os
 from pathlib import Path
 import queue
 import re
@@ -32,6 +33,7 @@ from private_state import PrivateStateError, SingleRun, atomic_write, load_priva
 ROOT = Path(__file__).resolve().parent
 RUNTIME = ROOT / "runtime"
 RESULT_PATH = RUNTIME / "result.txt"
+_IN_ROTATION_BATCH: ContextVar[bool] = ContextVar("in_rotation_batch", default=False)
 STAGES = {
     "initialized": "尚未开始修改 2FA",
     "change_started": "已开始修改请求，最终状态尚未确认",
@@ -86,6 +88,20 @@ BROWSER_COOKIES_SEEN = "浏览器已收到登录标记，账号身份仍待核�
 BROWSER_READING_ACCOUNT = "正在向网站读取本次登录的账号信息。"
 BROWSER_ACCOUNT_MATCHED = "已核对账号，登录邮箱与输入一致。"
 BROWSER_WORKSPACE_CLICKED = "已点选工作区，正在自动处理首次使用引导。"
+BROWSER_EMAIL_MESSAGES = {
+    "[session] password login option found": "已找到“使用密码登录”，正在切换。",
+    "[session] password login keyboard fallback": "密码登录入口点击未完成，正在尝试键盘确认。",
+    "[session] password login page ready": "已进入密码登录页面。",
+    "[session] email verification waiting for user": "仍停在邮箱验证页面，请在 Chrome 中选择密码登录或填写邮箱验证码，工具会等待最多 2 分钟并继续。",
+    "[session] email verification completed": "已离开邮箱验证页面，正在继续登录。",
+}
+BROWSER_EMAIL_ERRORS = {
+    "password_route_stalled": "已找到密码登录入口，但未能切换到密码页。请在 Chrome 中核对页面后重试。",
+    "email_password_option_missing": "工具未识别到邮箱验证页上的密码登录入口。请在 Chrome 中核对页面后重试。",
+    "email_verification_wait_expired": "等待邮箱验证超时，登录尚未完成。重试时请在 Chrome 中选择密码登录或填写邮箱验证码。",
+    "browser_window_closed": "Chrome 登录窗口已关闭，邮箱验证尚未完成。",
+}
+BROWSER_EMAIL_INCOMPLETE = "邮箱验证步骤未完成。请在重试时查看 Chrome 中显示的登录方式。"
 BROWSER_ONBOARDING_MESSAGES = {
     "[session] onboarding role selected": "已自动选择首次使用身份。",
     "[session] onboarding role continued": "正在进入后续使用引导。",
@@ -194,6 +210,8 @@ def describe_error(exc: BaseException) -> str:
     if isinstance(exc, ModuleNotFoundError):
         return "运行依赖尚未安装完整，请使用本目录的启动入口安装后再试。"
     diagnostic = safe_diagnostic(exc)
+    if diagnostic.get("stage") == "browser_email":
+        return BROWSER_EMAIL_ERRORS.get(diagnostic.get("reason"), BROWSER_EMAIL_INCOMPLETE)
     if diagnostic.get("reason") == "onboarding_wait_expired":
         return BROWSER_ONBOARDING_EXPIRED
     if diagnostic.get("reason") == "workspace_wait_expired":
@@ -235,8 +253,10 @@ def describe_error(exc: BaseException) -> str:
         return "本次 2FA 验证未通过，请核对当前密钥及 Windows 时间。"
     if any(marker in text for marker in ("cloudflare challenge", "cf-mitigated: challenge", "cf-chl-", "/cdn-cgi/challenge-platform")):
         return "登录连接被验证页面或访问限制拦截，自动流程已停止。"
-    if "email" in text and any(word in text for word in ("otp", "verification", "verify")):
-        return "登录需要邮箱验证码，当前仅有密码和 2FA 密钥，无法自动完成此步骤。"
+    if diagnostic.get("browser_step") == "email_verification" or (
+        "email" in text and any(word in text for word in ("otp", "verification", "verify"))
+    ):
+        return BROWSER_EMAIL_INCOMPLETE
     if "timeout" in text or isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
         return "等待服务响应超时；请根据下方保存的阶段判断账号状态。"
     if any(word in text for word in ("connect", "network", "transport", "proxy", "curl", "resolve")):
@@ -252,6 +272,26 @@ def describe_error(exc: BaseException) -> str:
 def _checkpoint_path(email: str) -> Path:
     name = hashlib.sha256(email.casefold().encode("utf-8")).hexdigest()
     return RUNTIME / "private" / (name + ".dpapi")
+
+
+@contextlib.contextmanager
+def _quiet_upstream():
+    # Upstream messages can contain bearer URLs and codes.
+    with open(os.devnull, "w", encoding="utf-8") as sink:
+        with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+            yield
+
+
+@contextlib.contextmanager
+def rotation_batch():
+    # Share the operation lock and process-wide output redirect for the batch.
+    # Each task has a distinct account and its own encrypted checkpoint.
+    with SingleRun(RUNTIME / "operation.lock"), _quiet_upstream():
+        token = _IN_ROTATION_BATCH.set(True)
+        try:
+            yield
+        finally:
+            _IN_ROTATION_BATCH.reset(token)
 
 
 async def rotate_account(
@@ -276,7 +316,8 @@ async def rotate_account(
         raise ToolError("代理地址格式不受支持。")
     logging.disable(logging.CRITICAL)
     path = _checkpoint_path(email)
-    with SingleRun(RUNTIME / "operation.lock"):
+    in_batch = _IN_ROTATION_BATCH.get()
+    with (contextlib.nullcontext() if in_batch else SingleRun(RUNTIME / "operation.lock")):
         state = load_private_state(path)
         if state is not None and str(state.get("email", "")).casefold() != email.casefold():
             raise ToolError("恢复记录与输入账号不匹配，已停止。")
@@ -417,6 +458,7 @@ async def rotate_account(
                     def browser_progress(message: str) -> None:
                         known = {
                             **BROWSER_ONBOARDING_MESSAGES,
+                            **BROWSER_EMAIL_MESSAGES,
                             "[session] bootstrapping NextAuth...": "浏览器正在打开登录入口。",
                             "[session] filling email...": "浏览器正在填写账号邮箱。",
                             "[session] selected password login from email verification": "已选择“使用密码继续”，正在进入密码登录。",
@@ -453,7 +495,7 @@ async def rotate_account(
                     return await asyncio.wait_for(
                         get_session(email=email, password=password, secret=secret,
                                     headless=False, proxy=proxy, existing_chrome_only=True,
-                                    log=browser_progress), timeout=240,
+                                    log=browser_progress), timeout=420,
                     )
                 use_browser = state.get("login_method") == "chrome"
                 if not use_browser:
@@ -480,8 +522,7 @@ async def rotate_account(
                     event(BROWSER_ACCOUNT_MATCHED)
                 return session
 
-            # Upstream messages can contain bearer URLs and codes; never forward them.
-            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with (contextlib.nullcontext() if in_batch else _quiet_upstream()):
                 if state["stage"] in {"enrolled", "activated", "sessions_pending"}:
                     event(SESSION_CLEANUP_RESUME if state["stage"] == "sessions_pending"
                           else "正在按已保存的新密钥恢复，不会再次解绑旧密钥。")

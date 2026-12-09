@@ -1,16 +1,18 @@
 """Exercise the existing-account path in Chrome with all traffic intercepted."""
 import asyncio
 from collections import Counter
+from contextlib import asynccontextmanager
 from copy import deepcopy
+from itertools import count
 from pathlib import Path
 import sys
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pyotp
-from playwright.async_api import async_playwright
+from playwright.async_api import Error as BrowserError, TimeoutError as BrowserTimeout, async_playwright
 import account_setup_browser as module
 from registration_mail import RegistrationError
 from scripts.check_registration_browser import form, Mailbox, SECRET
@@ -159,8 +161,132 @@ async def scenario(engine, *, mode='success', checkpoint=None):
     return task
 
 
+async def check_settings_navigation(engine):
+    browser = await engine.chromium.launch(channel="chrome", headless=True, args=["--disable-background-networking"])
+    try:
+        context = await browser.new_context(service_workers="block")
+        documents = []
+
+        async def intercept(route):
+            request = route.request
+            if urlsplit(request.url).hostname not in {"chatgpt.com", "auth.openai.com"}:
+                await route.abort()
+                return
+            if request.is_navigation_request():
+                documents.append(request.url)
+            await route.fulfill(content_type="text/html", body="<h1>Settings navigation fixture</h1>")
+
+        await context.route("**/*", intercept)
+        page = await context.new_page()
+        landing = "https://chatgpt.com/?fixture=landing"
+        await page.goto(landing)
+        for section in ("Account", "Security"):
+            await module.open_settings(page, section)
+            await page.wait_for_url(f"{landing}#settings/{section}", timeout=5000)
+        assert documents == [landing], "Settings navigation reloaded the login callback page"
+
+        await page.goto("https://auth.openai.com/other")
+        try:
+            await module.open_settings(page, "Account")
+        except RegistrationError:
+            assert page.url == "https://auth.openai.com/other"
+        else:
+            raise AssertionError("Settings opened outside the expected ChatGPT origin")
+    finally:
+        await browser.close()
+    print("PASS: settings use the existing document and preserve the landing query", flush=True)
+
+
+async def check_settings_wait(mode):
+    page = Mock(url="https://chatgpt.com/")
+    page.context.pages = [page]
+    page.is_closed.return_value = False
+    stages, saved = [], {}
+    trace = module.RegistrationTrace(saved.update)
+    closed_error = BrowserError("Target page, context or browser has been closed")
+    navigation_error = BrowserError("Execution context was destroyed, most likely because of a navigation")
+    field = SimpleNamespace(fill=AsyncMock())
+    reads = 0
+    form_visible = False
+
+    async def read_body(**_kwargs):
+        nonlocal reads, form_visible
+        reads += 1
+        if reads == 1:
+            return "Just a moment"
+        if mode == "closed":
+            page.is_closed.return_value = True
+            raise closed_error
+        if mode == "timeout":
+            page.url = f"https://chatgpt.com/?fixture=transition-{reads}"
+            raise navigation_error
+        if reads == 2:
+            page.url = "https://auth.openai.com/manage-password"
+            raise navigation_error
+        if reads == 3:
+            raise BrowserTimeout("Fixture body is temporarily unavailable")
+        if reads == 4:
+            return ""
+        form_visible = True
+        return "Set a password"
+
+    locators = {"body": SimpleNamespace(inner_text=read_body), "iframe": SimpleNamespace(count=AsyncMock(return_value=0))}
+    page.locator.side_effect = locators.__getitem__
+
+    @asynccontextmanager
+    async def expect_response(_match, *, timeout):
+        result = asyncio.get_running_loop().create_future()
+        result.set_result(SimpleNamespace(status=200, headers={}, json=AsyncMock(return_value={})))
+        yield SimpleNamespace(value=result)
+
+    page.expect_response = expect_response
+    fake_asyncio = SimpleNamespace(sleep=AsyncMock(), wait_for=asyncio.wait_for)
+    fake_time = SimpleNamespace(monotonic=count().__next__)
+
+    with (
+        patch.object(module, "asyncio", fake_asyncio),
+        patch.object(module, "time", fake_time),
+        patch.object(module, "open_settings", new_callable=AsyncMock) as open_settings,
+        patch.object(module, "password_fields", AsyncMock(side_effect=lambda _: [(field, "new-password")] if form_visible else [])),
+        patch.object(module, "code_fields", AsyncMock(return_value=None)),
+        patch.object(module, "password_control", AsyncMock(return_value=None)),
+        patch.object(module, "submit_form", new_callable=AsyncMock) as submit,
+    ):
+        try:
+            await module.set_password(
+                page, {"password": "Fixture-Password-24"}, Mailbox(),
+                lambda stage, _message: stages.append(stage), saved.update,
+                lambda: mode == "stopped" and "website_verification" in stages, trace,
+            )
+        except RegistrationError as exc:
+            assert mode in {"stopped", "timeout"}, exc
+            expected = ("needs_verification", "website_verification") if mode == "timeout" else ("interrupted", "password_settings")
+            assert (exc.status, exc.stage) == expected
+        except BrowserError as exc:
+            assert mode == "closed" and exc is closed_error
+        else:
+            assert mode == "completed"
+            assert reads >= 5 and saved["password_update_accepted"]
+            assert not trace.data["website_verification_pending"]
+
+        open_settings.assert_awaited_once_with(page, "Account")
+        assert stages.count("website_verification") == 1
+        if mode == "completed":
+            submit.assert_awaited_once_with(page, field)
+            field.fill.assert_awaited_once_with("Fixture-Password-24")
+        else:
+            submit.assert_not_awaited()
+            field.fill.assert_not_awaited()
+    print(f"PASS: settings verification {mode}", flush=True)
+
+
 async def main():
     async with async_playwright() as engine:
+        if '--settings-only' in sys.argv:
+            await check_settings_navigation(engine)
+            for mode in ('completed', 'timeout', 'stopped', 'closed'):
+                await check_settings_wait(mode)
+            return
         if '--recovery-only' in sys.argv:
             await scenario(engine,mode='known_password',checkpoint={'password_registered':True})
             await scenario(engine,mode='stale_password',checkpoint={'password_registered':True})

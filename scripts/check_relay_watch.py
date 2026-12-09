@@ -50,6 +50,9 @@ class History:
     def snapshot(self):
         return self.rotation
 
+    def is_active(self):
+        return bool(self.rotation and self.rotation.get('status') == 'running')
+
 
 class Desk:
     def __init__(self):
@@ -110,11 +113,11 @@ class Jobs:
         batches = self.history.read().get(_HISTORY_KEY, [])
         return next(batch for batch in batches if batch['id'] == batch_id)
 
-    def submit(self, connection_id, items, request_id, *, _source):
+    def submit(self, connection_id, items, request_id, *, task_concurrency=1, _source):
         if connection_id not in self.desk.connections or self.is_active():
             raise AssertionError('job needs an idle worker and an active connection')
         batch_id = f'synthetic-job-{len(self.history.read().get(_HISTORY_KEY, [])) + 1}'
-        batch = {'id': batch_id, 'request_id': request_id, 'source': _source,
+        batch = {'id': batch_id, 'request_id': request_id, 'source': _source, 'task_concurrency': task_concurrency,
                  'status': 'running', 'stop_requested': False, 'created_at': self.clock(), 'finished_at': None,
                  'items': [{**item, 'id': f'item-{index}', 'status': 'running' if index == 0 else 'queued', 'stage': '',
                             'email': account(item['account_id'])['email'], 'finished_at': None}
@@ -191,6 +194,7 @@ class RelayWatchChecks(unittest.TestCase):
     def test_query_schedule_is_persisted_and_runs_when_due(self):
         self.assertFalse(self.watch.snapshot()['enabled'])
         self.assertEqual(self.watch.snapshot()['interval_minutes'], 5)
+        self.assertEqual(self.watch.snapshot()['task_concurrency'], 1)
         self.assertEqual(self.desk.calls, [])
         self.history.records = [record(2)]
         limited = '额度查询返回 401，账号仍在限流中。'
@@ -206,10 +210,12 @@ class RelayWatchChecks(unittest.TestCase):
         self.assertEqual(result['last_counts']['unauthorized'], 2)
         self.assertEqual(result['next_scan_at'] - result['last_scan_at'], 300)
         self.watch.close()
+        self.history.mutate(lambda data: data['relay_watch'].pop('task_concurrency', None))
         self.now += 299
         self.launch()
         self.assertEqual(self.watch.snapshot()['accounts'], result['accounts'])
         self.assertEqual(self.watch.snapshot()['next_scan_at'], result['next_scan_at'])
+        self.assertEqual(self.watch.snapshot()['task_concurrency'], 1)
         self.assertEqual(self.desk.calls, [1, 2])
         self.now += 1
         self.wait_for(lambda value: value['last_success_at'] == self.now)
@@ -328,6 +334,67 @@ class RelayWatchChecks(unittest.TestCase):
         self.assertEqual(len(self.jobs.submissions), 1)
         self.assertEqual(next_scan['last_counts']['eligible'], 0)
         self.assertEqual(next_scan['retry_accounts'], result['retry_accounts'])
+
+    def test_new_credentials_refresh_missing_rows_and_recheck_without_bypassing_limits(self):
+        self.history.records = [record(number) for number in (2, 3, 4)]
+        self.desk.pages = [[account(1), account(2), account(3), account(4), account(5, eligible=False)]]
+        self.enable()
+        initial, *_ = self.wait_for_submission(1)
+        self.jobs.finish(initial, ['error', 'unknown', 'error'], stages={4: 'account_banned'})
+        self.wait_for(lambda value: value['active_batch_id'] is None and len(value['retry_accounts']) == 3)
+
+        self.history.records = [record(2)]
+        before = self.scan_again()
+        old_rows = {row['account_id']: row for row in before['accounts']}
+        for account_id in (1, 3, 4):
+            self.assertIn('请先导入', old_rows[account_id]['reason'])
+        self.assertFalse(self.retry_state(2)['paused'])
+        self.assertGreater(self.retry_state(2)['next_retry_at'], self.now)
+        self.assertTrue(self.retry_state(3)['paused'])
+        self.assertEqual(self.retry_state(4)['terminal_stage'], 'account_banned')
+
+        self.history.records = [record(number) for number in (1, 2, 3, 4)]
+        self.now += 1
+        self.desk.started.clear()
+        self.desk.resume.clear()
+        try:
+            self.watch.credentials_updated([account(number)['email'].upper() for number in (1, 3, 4)])
+            self.assertTrue(self.desk.started.wait(timeout=2), 'Saved credentials did not schedule a fresh scan')
+            updated = self.watch.snapshot()
+            rows = {row['account_id']: row for row in updated['accounts']}
+            self.assertEqual(rows[1]['reason'], '账号资料已保存在本机，等待重新检查。')
+            self.assertFalse(rows[1]['eligible'])
+            self.assertEqual(rows[2], old_rows[2])
+            self.assertEqual(rows[3]['reason'], self.retry_state(3)['reason'])
+            self.assertEqual(rows[4]['reason'], self.retry_state(4)['reason'])
+            self.assertEqual(rows[5], old_rows[5])
+            self.assertEqual(updated['last_counts'], before['last_counts'])
+            self.assertEqual(updated['retry_accounts'], before['retry_accounts'])
+        finally:
+            self.desk.resume.set()
+
+        batch, _, selection, _, _ = self.wait_for_submission(2)
+        self.assertEqual(selection, [{'account_id': 1, 'record_id': record(1)['id']}])
+        self.jobs.finish(batch, ['success'])
+        self.wait_for(lambda value: value['active_batch_id'] is None and not self.desk.connections)
+
+    def test_saving_credentials_keeps_disabled_and_paused_watch_stopped(self):
+        self.history.records = [record(1)]
+        self.watch.credentials_updated([account(1)['email']])
+        disabled = self.watch.snapshot()
+        self.assertFalse(disabled['enabled'])
+        self.assertIsNone(disabled['next_scan_at'])
+        self.assertEqual(self.desk.calls, [])
+
+        self.desk.error = (1, 401)
+        self.enable()
+        self.wait_for(lambda value: value['status'] == 'paused')
+        self.watch.credentials_updated([account(1)['email']])
+        paused = self.watch.snapshot()
+        self.assertEqual(paused['status'], 'paused')
+        self.assertIsNone(paused['next_scan_at'])
+        self.assertEqual(self.desk.calls, [1])
+        self.assertEqual(self.jobs.submissions, [])
 
     def test_restart_recovers_submitted_unknown_without_retrying_other_accounts(self):
         self.history.records = [record(1), record(2)]

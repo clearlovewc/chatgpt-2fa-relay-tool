@@ -70,6 +70,7 @@ def check_page(fixture, site_id, preview_path):
         watch = page.locator('#relayWatch')
         enabled = watch.locator('#watchEnabled')
         interval = watch.locator('#watchInterval')
+        concurrency = watch.locator('#watchTaskConcurrency')
         site = watch.locator('#watchSite')
         save = watch.locator('#watchSave')
         check_now = watch.locator('#watchCheck')
@@ -77,11 +78,13 @@ def check_page(fixture, site_id, preview_path):
 
         expect(watch.locator('#watchBadge')).to_have_text('未开启')
         expect(interval).to_have_value('5')
+        expect(concurrency).to_have_value('1')
         expect(check_now).to_be_disabled()
         enabled.check()
         expect(save).to_be_disabled()
         site.select_option(site_id)
         interval.fill('10')
+        concurrency.fill('3')
         save.click()
         expect(watch.locator('#watchNotice')).to_have_text('已保存自动恢复设置。')
         expect(rows).to_have_count(3, timeout=9000)
@@ -95,6 +98,7 @@ def check_page(fixture, site_id, preview_path):
         expect(enabled).to_be_checked()
         expect(site).to_have_value(site_id)
         expect(interval).to_have_value('10')
+        expect(concurrency).to_have_value('3')
         expect(rows).to_have_count(3)
         fixture.release_login.set()
         retry_rows = watch.locator('#watchRetryRows tr')
@@ -106,11 +110,13 @@ def check_page(fixture, site_id, preview_path):
 
         # The status refresh, including the result of an immediate check, preserves unsaved settings.
         interval.fill('11')
+        concurrency.fill('2')
         fixture.relay.accounts[1]['status'] = 'error'
         check_now.click()
         expect(rows).to_have_count(2, timeout=9000)
         expect(watch.locator('#watchCount')).to_have_text('2')
         expect(interval).to_have_value('11')
+        expect(concurrency).to_have_value('2')
         expect(save).to_be_enabled()
         assert fixture.login_count == 2  # "Check now" cannot bypass the paused result.
         fixture.relay.failed_ids.clear()
@@ -132,6 +138,7 @@ def check_page(fixture, site_id, preview_path):
         page.reload()
         expect(enabled).not_to_be_checked()
         expect(interval).to_have_value('11')
+        expect(concurrency).to_have_value('2')
 
         old_version = True
         before = watch_reads
@@ -140,11 +147,11 @@ def check_page(fixture, site_id, preview_path):
         expect(watch.locator('#watchContent')).to_be_hidden()
         assert watch_reads == before
         assert watch_posts == [
-            ('watch-configure', {'enabled': True, 'site_id': site_id, 'interval_minutes': 10}),
+            ('watch-configure', {'enabled': True, 'site_id': site_id, 'interval_minutes': 10, 'task_concurrency': 3}),
             ('watch-check', {}),
             ('watch-retry', {'site_id': site_id, 'account_id': 1}),
             ('watch-check', {}),
-            ('watch-configure', {'enabled': False, 'site_id': site_id, 'interval_minutes': 11}),
+            ('watch-configure', {'enabled': False, 'site_id': site_id, 'interval_minutes': 11, 'task_concurrency': 2}),
         ], watch_posts
         assert fixture.login_count == 3
         assert fixture.relay.writes == [1, 3, 1]

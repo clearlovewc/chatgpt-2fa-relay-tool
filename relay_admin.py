@@ -659,13 +659,17 @@ class RelayClient:
     def catalog(self) -> dict[str, Any]:
         groups = self.groups()
         default_group = next((group for group in groups if group["name"] == "openai-default"), None)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            proxy_request = pool.submit(self._request, "/proxies/all", "proxies")
+            model_request = pool.submit(self._request, "/groups/0/model-allowlist-candidates?platform=openai", "models")
+
         proxies = []
         models = []
         proxies_message = ""
         models_message = ""
         models_source = "manual"
         try:
-            data = self._request("/proxies/all", "proxies")
+            data = proxy_request.result()
             if not isinstance(data, list):
                 raise _request_error(502, "proxies")
             for item in data:
@@ -688,7 +692,7 @@ class RelayClient:
             proxies_message = "当前 Key 或站点无法读取代理列表。仍可使用不指定代理的授权方式。"
 
         try:
-            data = self._request("/groups/0/model-allowlist-candidates?platform=openai", "models")
+            data = model_request.result()
             if not isinstance(data, dict) or not isinstance(data.get("models"), list):
                 raise _request_error(502, "models")
             models = list(dict.fromkeys(model for entry in data["models"] if (model := model_id(entry))))

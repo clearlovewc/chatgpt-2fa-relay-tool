@@ -60,7 +60,8 @@ class FixtureRelay:
         self.failed_ids = set()
         self.wrong_workspace = False
         self.wrong_email = False
-        self.pending_target = None
+        self._pending_target = threading.local()
+        self._authorize_lock = threading.Lock()
 
     def catalog(self):
         return deepcopy(CATALOG)
@@ -78,17 +79,23 @@ class FixtureRelay:
             raise RelayError(409, '该账号目前不属于授权失效状态。')
         target = deepcopy(account)
         target['settings'] = {'workspace_policy': 'business', 'expected_workspace_id': target['workspace']['id'], 'proxy_id': None}
-        self.pending_target = target
+        self._pending_target.value = target
         return target
 
     def authorize(self, proxy_id=None):
-        index = len(self.authorizations) + 1
-        self.authorizations.append(deepcopy(self.pending_target))
+        target = getattr(self._pending_target, 'value', None)
+        self._pending_target.value = None
+        with self._authorize_lock:
+            self.authorizations.append(deepcopy(target))
+            index = len(self.authorizations)
         return {'session_id': f'offline-{index}',
                 'auth_url': f'https://auth.openai.com/oauth/authorize?state=offline-{index}'}
 
+    def target_for_session(self, session_id):
+        return self.authorizations[int(session_id.split('-')[-1]) - 1]
+
     def exchange(self, session_id, code, state, proxy_id=None):
-        target = self.authorizations[int(session_id.split('-')[-1]) - 1]
+        target = self.target_for_session(session_id)
         return credentials('wrong@example.test' if self.wrong_email else target['email'],
                            'wrong-team' if self.wrong_workspace else target['workspace']['id'])
 
@@ -123,21 +130,33 @@ class ReauthorizationFlowChecks(unittest.TestCase):
         self.release_login.set()
         self.entered_login = threading.Event()
         self.login_count = 0
+        self.login_lock = threading.Lock()
+        self.login_started = {}
+        self.login_release = {}
+        self.login_failure_ids = set()
         self.expected_login = {}
 
         async def login(url, email, password, secret, *, on_progress, on_callback, cancelled, **options):
-            self.login_count += 1
+            with self.login_lock:
+                self.login_count += 1
             self.assertEqual((password, secret), self.expected_login.get(email.casefold(), (PASSWORD, SECRET)))
-            target = self.relay.authorizations[-1]
+            state = parse_qs(urlsplit(url).query)['state'][0]
+            target = self.relay.target_for_session(state)
+            account_id = target['account_id']
+            self.assertEqual(email, target['email'])
             self.assertEqual(options['expected_workspace_id'], target['workspace']['id'])
             self.assertTrue(options['business_only'])
             on_progress('waiting_user', '离线模拟等待确认。')
             self.entered_login.set()
-            while not self.release_login.is_set() and not cancelled.is_set():
+            if account_id in self.login_started:
+                self.login_started[account_id].set()
+            release = self.login_release.get(account_id, self.release_login)
+            while not release.is_set() and not cancelled.is_set():
                 await asyncio.sleep(0.02)
             if not cancelled.is_set():
+                if account_id in self.login_failure_ids:
+                    raise LoginError('离线模拟登录失败。')
                 on_progress('callback', 'Offline callback received.')
-                state = parse_qs(urlsplit(url).query)['state'][0]
                 on_callback(f'http://localhost:1455/auth/callback?state={state}&code=offline-code')
 
         self.desk = RelayDesk(client_factory=lambda *_: self.relay, receiver_factory=NoReceiver, login_runner=login)
@@ -152,15 +171,35 @@ class ReauthorizationFlowChecks(unittest.TestCase):
 
     def tearDown(self):
         self.release_login.set()
+        for release in self.login_release.values():
+            release.set()
         self.client.__exit__(None, None, None)
         self.temp.cleanup()
 
     def post(self, action, payload):
         return self.client.post('/api/relay/' + action, json=payload)
 
-    def submit(self, items=None, request_id='offline-request-1'):
+    def submit(self, items=None, request_id='offline-request-1', **options):
         return self.post('reauth-submit', {'connection_id': self.cid, 'request_id': request_id,
-                                         'items': items or [{'account_id': 1, 'record_id': 'offline-record-0'}]})
+                                         'items': items or [{'account_id': 1, 'record_id': 'offline-record-0'}],
+                                         **options})
+
+    def prepare_blocked_parallel_selection(self):
+        self.expected_login['first@example.test'] = ('offline-latest#p$word', SECRET[::-1])
+        for account_id in (4, 5):
+            email = f'parallel-{account_id}@example.test'
+            self.relay.accounts[account_id] = {**self.relay.accounts[2], 'account_id': account_id, 'email': email,
+                                               'workspace': {'id': f'team-{account_id}', 'plan': 'business'}}
+            self.expected_login[email] = (PASSWORD, SECRET)
+        lines = '\n'.join('----'.join((email, *login)) for email, login in self.expected_login.items())
+        self.assertEqual(self.post('import-accounts', {'lines': lines}).status_code, 200)
+        response = self.post('reauth-candidates', {'connection_id': self.cid, 'page': 1})
+        self.assertEqual(response.status_code, 200)
+        histories = {row['account_id']: row['history']['id'] for row in response.json()['items']}
+        for account_id in self.relay.accounts:
+            self.login_started[account_id] = threading.Event()
+            self.login_release[account_id] = threading.Event()
+        return [{'account_id': account_id, 'record_id': histories[account_id]} for account_id in (1, 3, 2, 4, 5)]
 
     def terminal(self):
         deadline = time.monotonic() + 8
@@ -184,7 +223,13 @@ class ReauthorizationFlowChecks(unittest.TestCase):
         selection = [{'account_id': 1, 'record_id': 'offline-record-0'},
                      {'account_id': 3, 'record_id': 'offline-record-0'},
                      {'account_id': 2, 'record_id': 'offline-record-1'}]
-        self.assertEqual(self.submit(selection).status_code, 200)
+        self.release_login.clear()
+        response = self.submit(selection)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['batch']['task_concurrency'], 1)
+        self.assertTrue(self.entered_login.wait(3))
+        self.assertEqual(self.login_count, 1)
+        self.release_login.set()
         batch = self.terminal()
         self.assertEqual(batch['counts']['success'], 3)
         self.assertEqual(self.relay.writes, [1, 3, 2])
@@ -197,6 +242,38 @@ class ReauthorizationFlowChecks(unittest.TestCase):
         self.assertEqual(self.submit(selection).json()['batch']['id'], batch['id'])
         self.assertEqual(self.login_count, 3)
 
+    def test_parallel_reauth_refills_while_another_account_waits_and_keeps_original_ids(self):
+        selection = self.prepare_blocked_parallel_selection()
+        self.login_failure_ids = {2}
+        for value in (0, 21, True):
+            with self.subTest(invalid_concurrency=value):
+                self.assertEqual(self.submit(selection, task_concurrency=value).status_code, 422)
+        response = self.submit(selection, task_concurrency=3)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['batch']['task_concurrency'], 3)
+        for account_id in (1, 2, 4):
+            self.assertTrue(self.login_started[account_id].wait(3), f'Workspace {account_id} did not start')
+        self.assertFalse(self.login_started[3].is_set())  # Shares the first workspace's login.
+        self.assertFalse(self.login_started[5].is_set())
+
+        self.login_release[2].set()
+        self.assertTrue(self.login_started[5].wait(3), 'Failure did not release a slot while the first login waited')
+        self.assertFalse(self.login_started[3].is_set())
+        self.login_release[1].set()
+        self.assertTrue(self.login_started[3].wait(3), 'Sibling workspace did not start once its login was free')
+        for account_id in (3, 4, 5):
+            self.login_release[account_id].set()
+
+        batch = self.terminal()
+        self.assertEqual(batch['counts']['success'], 4)
+        self.assertEqual(batch['counts']['error'], 1)
+        self.assertEqual(sorted(self.relay.writes), [1, 3, 4, 5])
+        self.assertEqual([{key: item[key] for key in ('account_id', 'record_id')} for item in batch['items']], selection)
+        for item in batch['items']:
+            self.assertEqual(item['workspace']['id'], f"team-{item['account_id']}")
+        self.assertFalse(self.desk.has_active_login())
+        self.assertEqual(self.post('disconnect', {'connection_id': self.cid}).status_code, 200)
+
     def test_refresh_duplicate_submission_and_rotation_conflict(self):
         self.release_login.clear()
         first = self.submit()
@@ -205,7 +282,7 @@ class ReauthorizationFlowChecks(unittest.TestCase):
         self.assertEqual(self.submit(request_id='offline-request-2').status_code, 409)
         self.assertEqual(self.post('disconnect', {'connection_id': self.cid}).status_code, 409)
         boot = self.client.get('/api/bootstrap').json()
-        self.assertEqual(boot['relay_reauth_version'], 3)
+        self.assertEqual(boot['relay_reauth_version'], 4)
         self.assertEqual(self.client.get('/api/relay/reauth-batch').json()['batch']['id'], first.json()['batch']['id'])
         rotation = self.client.post('/api/batches', json={'lines': 'unused@example.test----offline-password----' + SECRET})
         self.assertEqual(rotation.status_code, 409)
@@ -287,17 +364,22 @@ class ReauthorizationFlowChecks(unittest.TestCase):
                                      'offline-duplicate').status_code, 422)
         self.assertEqual(self.submit([{'account_id': 1, 'record_id': 'missing-history'}], 'offline-missing').status_code, 409)
 
-    def test_cancel_current_does_not_start_remaining_or_write(self):
-        self.release_login.clear()
-        initial = self.submit([{'account_id': 1, 'record_id': 'offline-record-0'},
-                               {'account_id': 2, 'record_id': 'offline-record-1'}]).json()['batch']
-        self.assertTrue(self.entered_login.wait(3))
+    def test_cancel_reclaims_all_parallel_logins_without_starting_queued_items(self):
+        selection = self.prepare_blocked_parallel_selection()
+        response = self.submit(selection, task_concurrency=3)
+        self.assertEqual(response.status_code, 200)
+        initial = response.json()['batch']
+        for account_id in (1, 2, 4):
+            self.assertTrue(self.login_started[account_id].wait(3), f'Workspace {account_id} did not start')
         self.assertEqual(self.post('reauth-cancel', {'batch_id': initial['id']}).status_code, 200)
         final = self.terminal()
         self.assertEqual(final['counts']['success'], 0)
-        self.assertEqual(final['counts']['skipped'], 1)
+        self.assertEqual(final['counts']['skipped'], 2)
+        self.assertEqual(final['counts']['error'], 3)
         self.assertEqual(self.relay.writes, [])
-        self.assertEqual(self.login_count, 1)
+        self.assertEqual(self.login_count, 3)
+        self.assertFalse(self.desk.has_active_login())
+        self.assertEqual(self.post('disconnect', {'connection_id': self.cid}).status_code, 200)
 
     def test_restart_preserves_uncertain_and_queued_results_without_resubmitting(self):
         def seed(state):
@@ -308,6 +390,7 @@ class ReauthorizationFlowChecks(unittest.TestCase):
         recovered.initialize()
         batch = recovered.snapshot()
         self.assertEqual(batch['status'], 'interrupted')
+        self.assertEqual(batch['task_concurrency'], 1)
         self.assertEqual([i['status'] for i in batch['items']], ['unknown', 'interrupted'])
         self.assertEqual(self.login_count, 0)
 

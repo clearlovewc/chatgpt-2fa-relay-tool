@@ -54,6 +54,118 @@ class SessionError(Exception):
     """Login/session fetch failed."""
 
 
+_PASSWORD_LOGIN_LABEL = re.compile(
+    r"^\s*(?:(?:continue|sign\s*in|log\s*in)\s+with\s+(?:your\s+)?password"
+    r"|use\s+(?:your\s+)?password(?:\s+instead|\s+to\s+(?:sign|log)\s*in)?"
+    r"|(?:使用|用|改用)\s*密[码碼](?:\s*(?:继续|繼續|登录|登入|登錄))?)\s*[.!。！]?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _is_email_verification_page(url: str) -> bool:
+    parsed = urlparse(url)
+    return (parsed.scheme == "https" and parsed.netloc == "auth.openai.com"
+            and parsed.path.rstrip("/") == "/email-verification")
+
+
+def _login_destination(url: str) -> str | None:
+    """Identify the next login step after password or manual email verification."""
+    parsed = urlparse(url)
+    if parsed.scheme != "https":
+        return None
+    if parsed.netloc == "chatgpt.com":
+        return "logged_in"
+    if parsed.netloc == "auth.openai.com":
+        if parsed.path.rstrip("/") == "/mfa-challenge" or parsed.path.startswith("/mfa-challenge/"):
+            return "mfa"
+        if parsed.path.rstrip("/") in {"/workspace", "/select-workspace", "/consent", "/authorize/consent", "/about-you"}:
+            return "session_pending"
+    return None
+
+
+async def _resolve_email_verification_landing(
+    page: Any, log: LogFn, *, allow_manual: bool = False,
+    timeout: float = 120.0, password_timeout: float = 20.0,
+) -> None:
+    """Activate the page's password option and wait for the actual transition."""
+    if not _is_email_verification_page(page.url):
+        return
+    password_field = page.locator('input[type="password"]:visible, input[name="password"]:visible').first
+    controls = page.get_by_role("button", name=_PASSWORD_LOGIN_LABEL).or_(
+        page.get_by_role("link", name=_PASSWORD_LOGIN_LABEL)
+    )
+    deadline = time.monotonic() + password_timeout
+    option_seen = False
+    use_keyboard = False
+    waiting_for_user = False
+    next_action = 0.0
+    attempts = 0
+
+    while True:
+        if page.is_closed():
+            error = SessionError("The login window was closed during email verification.")
+            error.diagnostic = {"stage": "browser_email", "reason": "browser_window_closed"}
+            raise error
+        if not _is_email_verification_page(page.url):
+            if urlparse(page.url).path.startswith("/create-account/"):
+                raise SessionError("Account reached the create-account flow instead of login.")
+            if urlparse(page.url).path.rstrip("/") == "/log-in/password":
+                log("[session] password login page ready")
+            else:
+                log("[session] email verification completed")
+            return
+        try:
+            if await password_field.is_visible():
+                log("[session] password login page ready")
+                return
+        except Exception:
+            # A navigation can replace the document between the URL and DOM reads.
+            pass
+        now = time.monotonic()
+        if now >= deadline:
+            if allow_manual and not waiting_for_user:
+                waiting_for_user = True
+                deadline = now + timeout
+                log("[session] email verification waiting for user")
+            else:
+                reason = "email_verification_wait_expired" if waiting_for_user else (
+                    "password_route_stalled" if option_seen else "email_password_option_missing"
+                )
+                error = SessionError("The browser did not leave the email verification step.")
+                error.diagnostic = {"stage": "browser_email", "reason": reason}
+                raise error
+        if not waiting_for_user and now >= next_action and attempts < 3:
+            try:
+                count = await controls.count()
+            except Exception:
+                count = 0
+            for index in range(count):
+                control = controls.nth(index)
+                try:
+                    if not await control.is_visible():
+                        continue
+                    if not option_seen:
+                        option_seen = True
+                        log("[session] password login option found")
+                    if not await control.is_enabled():
+                        continue
+                    attempts += 1
+                    next_action = time.monotonic() + 3.0
+                    if use_keyboard:
+                        log("[session] password login keyboard fallback")
+                        await control.press("Enter", timeout=_AUTH_SUBMIT_TIMEOUT_MS)
+                    else:
+                        await control.click(timeout=_AUTH_SUBMIT_TIMEOUT_MS)
+                    log("[session] selected password login from email verification")
+                except Exception:
+                    # A headed window can receive keyboard input while its
+                    # pointer is blocked. Recheck navigation before trying Enter.
+                    next_action = time.monotonic()
+                use_keyboard = True
+                break
+        await asyncio.sleep(0.25)
+
+
 def _matches_totp_verification(response: Any, expected_code: str) -> bool:
     """Match this submission only; never expose the code or request body."""
     try:
@@ -282,13 +394,19 @@ async def _advance_onboarding(page: Any, state: _OnboardingState, log: LogFn) ->
     return True
 
 
-async def _wait_for_browser_session(ctx: Any, page: Any, log: LogFn, *, timeout: float | None = None) -> None:
+async def _wait_for_browser_session(ctx: Any, page: Any, log: LogFn, *, timeout: float | None = None,
+                                    allow_manual: bool = False) -> None:
     deadline = time.monotonic() + (timeout if timeout is not None else _SESSION_COOKIE_TIMEOUT_SECONDS)
     workspace_seen = workspace_selected = False
     workspace_next_probe = 0.0
+    email_verification_handled = False
     onboarding = _OnboardingState()
     ready_since = None
     while time.monotonic() < deadline:
+        if _is_email_verification_page(page.url) and not email_verification_handled:
+            await _resolve_email_verification_landing(page, log, allow_manual=allow_manual)
+            email_verification_handled = True
+            deadline = time.monotonic() + (timeout if timeout is not None else _SESSION_COOKIE_TIMEOUT_SECONDS)
         if await _advance_onboarding(page, onboarding, log):
             ready_since = None
             await asyncio.sleep(0.5)
@@ -1569,79 +1687,6 @@ async def _get_session_browser(
             await locator.fill("", timeout=10_000)
             await locator.type(value, delay=delay, timeout=10_000)
 
-        async def _continue_with_password_from_email_verification() -> bool:
-            """Leave the email-verification landing page for password login.
-
-            Some password accounts initially land on this page even though they
-            do not require an email OTP. The page offers a password path, but
-            treating it as an email form made the session flow wait for a
-            password input that could never appear.
-            """
-            if "/email-verification" not in page.url.lower():
-                return False
-
-            # The control may be rendered after navigation and translated by
-            # the site. Match its password-specific label, never the OTP submit.
-            labels = (
-                "continuewithpassword", "signinwithpassword", "usepassword",
-                "使用密码继续", "使用密碼繼續", "用密码继续", "用密碼繼續",
-                "使用密码登录", "使用密碼登入", "使用密碼登錄",
-            )
-            controls = page.locator('button, a, [role="button"]')
-            control_deadline = time.monotonic() + 10.0
-            while time.monotonic() < control_deadline:
-                if "/email-verification" not in page.url.lower():
-                    return "/log-in/password" in page.url.lower()
-                try:
-                    count = min(await controls.count(), 32)
-                except Exception:
-                    count = 0
-
-                for index in range(count):
-                    control = controls.nth(index)
-                    try:
-                        if not await control.is_visible(timeout=500):
-                            continue
-                        text = (await control.inner_text(timeout=500) or "").strip()
-                        aria_label = await control.get_attribute("aria-label", timeout=500) or ""
-                        label = re.sub(r"\s+", "", text + " " + aria_label).casefold()
-                        if not any(phrase in label for phrase in labels):
-                            continue
-                        await control.click(timeout=_AUTH_SUBMIT_TIMEOUT_MS)
-                    except Exception:
-                        continue
-                    log("[session] selected password login from email verification")
-
-                    deadline = time.monotonic() + 10.0
-                    while time.monotonic() < deadline:
-                        current_url = page.url.lower()
-                        if "/log-in/password" in current_url:
-                            log("[session] password login page ready")
-                            return True
-                        if "/create-account/" in current_url:
-                            log("[session] email verification led to create-account; stopping")
-                            return False
-                        await asyncio.sleep(0.25)
-                    log("[session] password login navigation timed out after email verification")
-                    return False
-                await asyncio.sleep(0.25)
-            return False
-
-        async def _resolve_email_verification_landing() -> None:
-            """Use the safe password route or fail with the actual auth state."""
-            if "/email-verification" not in page.url.lower():
-                return
-            await _continue_with_password_from_email_verification()
-            if "/email-verification" in page.url.lower():
-                raise SessionError(
-                    "email verification requires a code or the password login option "
-                    f"is unavailable. URL: {page.url}"
-                )
-            if "/create-account/" in page.url.lower():
-                raise SessionError(
-                    f"account reached create-account flow instead of password login. URL: {page.url}"
-                )
-
         # Step 1: bootstrap
         log("[session] bootstrapping NextAuth...")
         authorize_url = await bootstrap_authorize_url(
@@ -1666,11 +1711,12 @@ async def _get_session_browser(
         await asyncio.sleep(3.0)
         log(f"[session] at: {page.url.split('?')[0]}")
 
-        await _resolve_email_verification_landing()
+        await _resolve_email_verification_landing(page, log, allow_manual=not headless)
 
         # Có thể ở /log-in (email step) → cần fill email trước
         # Hoặc ở /log-in/password → fill password luôn
-        if "/log-in/password" not in page.url:
+        password_field = page.locator('input[type="password"]:visible, input[name="password"]:visible').first
+        if _login_destination(page.url) is None and not await password_field.is_visible():
             email_input = None
             for sel in (
                 'input[name="email"]',
@@ -1695,33 +1741,42 @@ async def _get_session_browser(
                 ), step="email")
                 await asyncio.sleep(3.0)
                 log(f"[session] after email: {page.url.split('?')[0]}")
-                await _resolve_email_verification_landing()
+                await _resolve_email_verification_landing(page, log, allow_manual=not headless)
 
-        # Step 3: fill password
+        # Email verification can lead to a password form, MFA or a session.
         pwd_input = None
-        for sel in ('input[type="password"]', 'input[name="password"]'):
-            try:
-                loc = page.locator(sel).first
-                await loc.wait_for(state="visible", timeout=15000)
-                pwd_input = loc
+        terminal_state = None
+        password_deadline = time.monotonic() + 30.0
+        while time.monotonic() < password_deadline:
+            if _is_email_verification_page(page.url):
+                await _resolve_email_verification_landing(page, log, allow_manual=not headless)
+                password_deadline = time.monotonic() + 30.0
+            terminal_state = _login_destination(page.url)
+            if terminal_state is not None:
                 break
+            field = page.locator('input[type="password"]:visible, input[name="password"]:visible').first
+            try:
+                if await field.is_visible():
+                    pwd_input = field
+                    break
             except Exception:
-                continue
-
-        if not pwd_input:
+                pass
+            await asyncio.sleep(0.25)
+        if pwd_input is None and terminal_state is None:
             raise SessionError(f"password input not found. URL: {page.url}")
 
-        log("[session] filling password...")
-        await _replace_input_text(pwd_input, password, delay=40)
-        await asyncio.sleep(0.3)
+        if pwd_input is not None:
+            log("[session] filling password...")
+            await _replace_input_text(pwd_input, password, delay=40)
+            await asyncio.sleep(0.3)
 
-        # Submit password — sau đây không retry để tránh login spam
-        await _submit_auth_form(pwd_input, (
-            'button[type="submit"]',
-            'button:has-text("Continue")',
-            'button:has-text("Log in")',
-        ), step="password")
-        progress["password_submitted"] = True
+            # Submit password — sau đây không retry để tránh login spam
+            await _submit_auth_form(pwd_input, (
+                'button[type="submit"]',
+                'button:has-text("Continue")',
+                'button:has-text("Log in")',
+            ), step="password")
+            progress["password_submitted"] = True
 
         # Step 4: poll chờ terminal state sau submit password
         # Terminal states:
@@ -1731,22 +1786,18 @@ async def _get_session_browser(
         _POST_PASSWORD_DEADLINE = _POST_PASSWORD_REDIRECT_TIMEOUT_SECONDS
         _POLL_INTERVAL = 1.0
         poll_end = time.monotonic() + _POST_PASSWORD_DEADLINE
-        terminal_state: str | None = None  # "mfa" | "logged_in" | "login_error"
-
-        while time.monotonic() < poll_end:
+        email_verification_handled = False
+        while terminal_state is None and time.monotonic() < poll_end:
             await asyncio.sleep(_POLL_INTERVAL)
             current_url = page.url.lower()
 
-            # Terminal: đã redirect về chatgpt.com (no MFA account hoặc MFA đã xong)
-            if "chatgpt.com" in current_url and "auth.openai.com" not in current_url:
-                terminal_state = "logged_in"
-                log(f"[session] after password: redirected to chatgpt.com")
-                break
-
-            # Terminal: MFA challenge page
-            if "mfa" in current_url:
-                terminal_state = "mfa"
-                log(f"[session] after password: MFA page detected (URL)")
+            if _is_email_verification_page(page.url) and not email_verification_handled:
+                await _resolve_email_verification_landing(page, log, allow_manual=not headless)
+                email_verification_handled = True
+                poll_end = time.monotonic() + _POST_PASSWORD_DEADLINE
+                current_url = page.url.lower()
+            terminal_state = _login_destination(page.url)
+            if terminal_state is not None:
                 break
 
             # Check content cho trường hợp URL không chứa "mfa" nhưng page content có
@@ -1795,12 +1846,8 @@ async def _get_session_browser(
 
         if terminal_state is None:
             # Deadline hết mà chưa đạt terminal state → check lần cuối
-            current_url = page.url.lower()
-            if "mfa" in current_url:
-                terminal_state = "mfa"
-            elif "chatgpt.com" in current_url and "auth.openai.com" not in current_url:
-                terminal_state = "logged_in"
-            else:
+            terminal_state = _login_destination(page.url)
+            if terminal_state is None:
                 raise SessionError(
                     f"timeout waiting for post-password redirect "
                     f"({_POST_PASSWORD_DEADLINE}s). URL: {page.url}"
@@ -1854,7 +1901,7 @@ async def _get_session_browser(
             log(f"[session] after MFA submit: {page.url.split('?')[0]}")
 
         # Complete optional first-use pages before exporting the login session.
-        await _wait_for_browser_session(ctx, page, log)
+        await _wait_for_browser_session(ctx, page, log, allow_manual=not headless)
 
         # Đảm bảo đang ở chatgpt.com
         if "chatgpt.com" not in page.url:

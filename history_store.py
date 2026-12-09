@@ -77,11 +77,13 @@ class HistoryStore:
         with self._lock:
             return deepcopy(self._load_locked())
 
-    def mutate(self, callback: Callable[[dict[str, Any]], _Result]) -> _Result:
+    def mutate(self, callback: Callable[[dict[str, Any]], _Result], *, skip_unchanged: bool = False) -> _Result:
         with self._lock:
             candidate = deepcopy(self._load_locked())
             result = deepcopy(callback(candidate))
             _validate_history(candidate)
+            if skip_unchanged and candidate == self._value:
+                return result
             # Serialization/encryption/write errors do not commit the candidate.
             try:
                 save_private_state(self.path, candidate)

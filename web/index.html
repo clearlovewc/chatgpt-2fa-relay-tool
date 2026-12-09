@@ -59,10 +59,15 @@
                 <div class="input-wrap textarea-wrap"><textarea id="accountInput" name="accounts" class="secret-masked" rows="5" autocomplete="off" spellcheck="false" autocapitalize="none" placeholder="邮箱----密码----当前2FA密钥&#10;邮箱----密码----当前2FA密钥" maxlength="4200000" aria-describedby="accountHint formError" required></textarea><button id="toggleInput" class="visibility-button" type="button" aria-label="显示账号信息" aria-pressed="false"><svg class="icon"><use href="#i-eye"/></svg></button></div>
                 <p id="accountHint" class="field-hint">一次最多 500 个账号。最后一项填写当前验证器密钥，已改过的账号也可以再次更换。</p>
                 <div class="options-row"><label class="checkbox-label"><input id="systemProxy" type="checkbox" checked><span>使用系统代理</span></label><label class="checkbox-label"><input id="browserLogin" type="checkbox"><span>使用 Chrome 登录</span></label></div>
+                <div class="task-concurrency-field"><label for="taskConcurrency" class="field-label">任务并发数</label><input id="taskConcurrency" type="number" min="1" max="20" step="1" value="3" inputmode="numeric" aria-describedby="taskConcurrencyHint"><p id="taskConcurrencyHint" class="field-hint">同时处理的账号数，可选 1～20。完成一个就开始下一个。</p></div>
                 <div class="repeat-preference"><label class="checkbox-label"><input id="logoutOtherSessions" type="checkbox" aria-describedby="sessionCleanupHint" disabled><span>更换后退出不同地点的会话</span></label><p id="sessionCleanupHint">默认关闭。开启后，新 2FA 验证通过才按活动会话显示的城市／地区保留同地点会话，退出其他地点。此选择随批次保存。</p></div>
                 <div class="repeat-preference"><label class="checkbox-label"><input id="skipHistoryConfirmation" type="checkbox"><span>历史账号无需确认，直接更换</span></label><p id="preferenceStatus">此选项会记住，下次提交继续使用。当前已等待确认的账号仍需手动确认。</p></div>
+                <div id="autoPushRelayOption" class="repeat-preference" hidden>
+                  <label class="checkbox-label"><input id="autoPushRelay" type="checkbox" aria-describedby="autoPushRelayHint" disabled><span>更换成功后推送号池</span></label>
+                  <p id="autoPushRelayHint">开启后，新 2FA 验证通过的账号会按「中转站上号」当前连接的站点和入站设置自动推送。</p>
+                </div>
                 <p id="formError" class="form-error" role="alert" hidden></p>
-                <div class="form-actions"><button id="startButton" class="button button-primary" type="submit" disabled><span id="startButtonText">开始批量更换</span><svg class="icon"><use href="#i-arrow"/></svg></button><span class="action-hint">逐条处理 · 结果自动保存</span></div>
+                <div class="form-actions"><button id="startButton" class="button button-primary" type="submit" disabled><span id="startButtonText">开始批量更换</span><svg class="icon"><use href="#i-arrow"/></svg></button><span class="action-hint">按并发数处理 · 结果自动保存</span></div>
               </form>
             </section>
 
@@ -70,9 +75,17 @@
               <div class="card-heading"><div class="title-with-number"><span class="section-number">02</span><h2 id="progressTitle">当前批次</h2></div><span id="batchBadge" class="badge neutral">等待开始</span></div>
               <div id="batchSummary" class="batch-summary" hidden><div><strong id="countTotal">0</strong><span>总计</span></div><div><strong id="countSuccess">0</strong><span>成功</span></div><div><strong id="countPending">0</strong><span>待确认</span></div><div><strong id="countError">0</strong><span>未完成</span></div></div>
               <div class="progress-message"><span id="progressIndicator" class="progress-indicator"></span><p id="progressMessage" role="status" aria-live="polite">粘贴多条账号后，点击“开始批量更换”。</p></div>
-              <div id="resumeBox" class="resume-box" hidden><p>本批次有中断任务，将按已保存的阶段继续，不会重新创建一轮更换。</p><button id="resumeButton" class="button button-secondary" type="button">继续未完成批次</button></div>
+              <div id="resumeBox" class="resume-box" hidden>
+                <p id="resumeHint">本批次有中断任务，可以按已保存的阶段继续。</p>
+                <div class="resume-actions">
+                  <button id="resumeButton" class="button button-secondary" type="button" disabled>继续未完成批次</button>
+                  <button id="newBatchButton" class="button button-secondary" type="button" hidden disabled>开始新任务</button>
+                  <button id="skipSelectedPending" class="button button-secondary" type="button" hidden disabled>跳过所选待确认账号</button>
+                  <button id="closeBatchButton" class="button button-secondary" type="button" hidden disabled>结束本批次</button>
+                </div>
+              </div>
               <div id="batchResultSelection" class="result-selection-bar" hidden>
-                <label class="checkbox-label"><input id="batchSelectAllResults" type="checkbox"><span>全选本批可读取结果</span></label>
+                <label class="checkbox-label"><input id="batchSelectAllResults" type="checkbox"><span id="batchSelectAllLabel">全选本批可读取结果</span></label>
                 <span id="batchSelectedResultsCount" class="result-selection-count" role="status">已选 0 条</span>
                 <button id="batchReadSelectedResults" class="button button-secondary" type="button" disabled>读取所选结果</button>
                 <button id="batchClearResultSelection" class="text-button" type="button" disabled>清空选择</button>
@@ -113,6 +126,11 @@
                 <label class="field-label" for="registerInput">邮箱----URL</label>
                 <textarea id="registerInput" class="relay-textarea" rows="6" placeholder="member1@gmail.com----https://mail.example.com/code/one&#10;member2@icloud.com----https://mail.example.com/code/two" aria-describedby="registerInputHint" autocomplete="off" autocapitalize="none" spellcheck="false"></textarea>
                 <p id="registerInputHint" class="register-hint" aria-live="polite">每行一个任务，最多 100 条。URL 打开后应直接显示验证码或邮件正文。</p>
+              </div>
+              <div id="registerTaskConcurrencyField" class="task-concurrency-field" hidden>
+                <label for="registerTaskConcurrency" class="field-label">任务并发数</label>
+                <input id="registerTaskConcurrency" type="number" min="1" max="20" step="1" value="3" inputmode="numeric" aria-describedby="registerTaskConcurrencyHint" required disabled>
+                <p id="registerTaskConcurrencyHint" class="register-hint">同时处理的账号数，可选 1～20。</p>
               </div>
               <p id="registerProfileHint" class="register-hint">只需已注册账号的邮箱和接码 URL。密码自动生成并加密保存；旧任务继续使用已保存的密码和 2FA 进度。</p>
               <button id="registerStart" class="button button-primary" type="submit" disabled>开始设置密码与 2FA</button>
@@ -399,12 +417,17 @@
                   <div><label for="watchInterval" class="field-label">间隔（分钟）</label><input id="watchInterval" type="number" min="1" max="60" step="1" value="5" required></div>
                 </div>
                 <p id="watchSiteHint" class="relay-message"></p>
+                <div id="watchTaskConcurrencyField" class="task-concurrency-field" hidden>
+                  <label for="watchTaskConcurrency" class="field-label">任务并发数</label>
+                  <input id="watchTaskConcurrency" type="number" min="1" max="20" step="1" value="1" inputmode="numeric" aria-describedby="watchTaskConcurrencyHint" required disabled>
+                  <p id="watchTaskConcurrencyHint" class="relay-message">一批同时恢复的账号数，可选 1～20。保存后对下一批生效。</p>
+                </div>
                 <div class="relay-actions">
                   <button id="watchSave" class="button button-primary" type="submit" disabled>保存自动恢复设置</button>
                   <button id="watchCheck" class="button button-secondary" type="button" disabled>立即检查</button>
                 </div>
               </form>
-              <p class="relay-message">默认每 5 分钟检查一次，使用最新的手动导入资料或更换记录完成登录，恢复原账号及原工作空间。本机工具运行时，关闭网页也会继续；关闭开关后，当前账号完成，后续账号停止。</p>
+              <p class="relay-message">默认每 5 分钟检查一次，使用最新的手动导入资料或更换记录完成登录，恢复原账号及原工作空间。本机工具运行时，关闭网页也会继续。关闭开关后，正在处理的账号完成，后续账号停止。</p>
               <p id="watchNotice" class="relay-message" role="status"></p>
               <div id="watchStatus" class="watch-status" hidden>
                 <p id="watchMessage" class="relay-message"></p>
@@ -446,7 +469,7 @@
                     <button id="reauthImportSave" class="button button-secondary" type="submit" disabled>导入账号</button>
                     <button id="reauthImportStart" class="button button-primary" type="button" disabled>导入并启动检测</button>
                   </div>
-                  <p class="relay-message">启动检测使用上方“自动检查与恢复”中选择的已保存中转站和间隔，发现 401 后自动恢复。仅导入不要求先连接中转站。</p>
+                  <p class="relay-message">启动检测使用上方“自动检查与恢复”中填写的设置，发现 401 后自动恢复。仅导入无需连接中转站。</p>
                 </form>
                 <p id="reauthImportNotice" class="relay-message" role="status"></p>
                 <details id="reauthImportedList" hidden><summary id="reauthImportedCount"></summary>
@@ -467,6 +490,11 @@
                     <table class="record-table"><thead><tr><th scope="col">选择</th><th scope="col">邮箱 / 站内账号</th><th scope="col">工作空间</th><th scope="col">账号资料</th></tr></thead><tbody id="reauthCandidateRows"></tbody></table>
                   </div>
                   <div id="reauthPages" class="pagination" hidden><span id="reauthPageInfo"></span><div><button id="reauthPrev" class="button button-secondary" type="button">上一页</button><button id="reauthNext" class="button button-secondary" type="button">下一页</button></div></div>
+                  <div id="reauthTaskConcurrencyField" class="task-concurrency-field" hidden>
+                    <label for="reauthTaskConcurrency" class="field-label">任务并发数</label>
+                    <input id="reauthTaskConcurrency" type="number" min="1" max="20" step="1" value="3" inputmode="numeric" aria-describedby="reauthTaskConcurrencyHint" required disabled>
+                    <p id="reauthTaskConcurrencyHint" class="relay-message">同时重授权的账号数，可选 1～20。</p>
+                  </div>
                   <div class="relay-actions">
                     <button id="reauthSubmit" class="button button-primary" type="button" disabled>重授权并启用调用</button>
                     <span id="reauthSelected" class="quiet-label" role="status">已选 0 个账号</span>
@@ -479,7 +507,7 @@
                 <p id="reauthProgressMessage" class="relay-message" role="status"></p>
                 <div class="relay-actions">
                   <button id="reauthStop" class="button button-secondary" type="button" hidden>停止后续账号</button>
-                  <button id="reauthCancel" class="text-button" type="button" hidden>取消当前登录并停止</button>
+                  <button id="reauthCancel" class="text-button" type="button" hidden>取消登录并停止</button>
                 </div>
                 <div class="table-scroll relay-table reauth-results">
                   <table class="record-table"><thead><tr><th scope="col">邮箱 / 站内账号</th><th scope="col">工作空间</th><th scope="col">结果</th></tr></thead><tbody id="reauthResultRows"></tbody></table>
@@ -492,14 +520,15 @@
             <form id="relayImportForm" autocomplete="off">
               <label for="relayEmails" class="field-label">每行一个账号：邮箱----密码----2FA</label>
               <textarea id="relayEmails" rows="3" class="relay-textarea" autocomplete="off" spellcheck="false" autocapitalize="none" aria-describedby="relayImportHint" placeholder="name@example.com----密码----2FA密钥" maxlength="161000"></textarea>
-              <p id="relayImportHint" class="relay-message">三段信息用于本次自动登录，提交后清空输入框，不写入浏览器存储。也支持仅填写邮箱，再自行登录。</p>
+              <p id="relayImportHint" class="relay-message">两个按钮都会把完整账号资料加密保存在本机。只填邮箱也可加入列表并手动授权。</p>
+              <div class="task-concurrency-field"><label for="relayTaskConcurrency" class="field-label">任务并发数</label><input id="relayTaskConcurrency" type="number" min="1" max="20" step="1" value="3" inputmode="numeric" aria-describedby="relayTaskConcurrencyHint"><p id="relayTaskConcurrencyHint" class="relay-message">同时处理的账号数，可选 1～20。每个账号使用独立的登录窗口。</p></div>
               <div class="relay-actions">
                 <button class="button button-primary" id="relayImportStart" type="submit" disabled>加入并自动接入</button>
-                <button class="button button-secondary" type="submit">仅加入列表</button>
+                <button class="button button-secondary" id="relayImportOnly" type="submit" formnovalidate>仅加入列表</button>
               </div>
             </form>
             <p class="relay-message">定制中转站在兑换授权时会尝试关闭该账号的训练数据共享。</p>
-            <p class="relay-message">账号按顺序打开独立 Chrome 窗口，完成登录、选择团队、授权和入站。人机验证、邮箱验证或无法唯一确定的团队会显示等待提示。</p>
+            <p class="relay-message">按任务并发数打开独立 Chrome 窗口，完成登录、选择团队、授权和入站。需要补充操作的账号会单独显示等待提示，其他运行中的账号继续处理。</p>
             <div class="relay-actions">
               <p id="relayBatchStatus" class="relay-message" role="status"></p>
               <button id="relayStopBatch" class="text-button" type="button" hidden>停止后续授权</button>
@@ -532,6 +561,25 @@
               </details>
               <p id="relayFlowMessage" class="relay-message" role="status"></p>
             </section>
+            <details id="relaySavedAccounts" class="relay-settings-section" open>
+              <summary>已保存的账号资料 <span id="relaySavedAccountCount" class="quiet-label"></span></summary>
+              <div class="relay-section-body">
+                <div class="relay-actions">
+                  <p id="relaySavedAccountNotice" class="relay-message" role="status">正在读取本机资料。</p>
+                  <button id="relaySavedAccountRefresh" class="text-button" type="button">刷新资料</button>
+                </div>
+                <div class="relay-fields relay-saved-account-search">
+                  <div>
+                    <label for="relaySavedAccountSearch" class="field-label">搜索邮箱</label>
+                    <input id="relaySavedAccountSearch" type="search" autocomplete="off" spellcheck="false" placeholder="输入部分或完整邮箱">
+                  </div>
+                </div>
+                <p id="relaySavedAccountSearchEmpty" class="relay-message" role="status" hidden>没有匹配的邮箱。</p>
+                <div id="relaySavedAccountTable" class="table-scroll relay-table imported-table" hidden>
+                  <table class="record-table"><thead><tr><th scope="col">邮箱</th><th scope="col">来源</th><th scope="col">保存时间</th><th scope="col">操作</th></tr></thead><tbody id="relaySavedAccountRows"></tbody></table>
+                </div>
+              </div>
+            </details>
           </section>
         </fieldset>
       </section>
@@ -539,6 +587,44 @@
     </main>
   </div>
   <dialog id="recordDialog" class="record-dialog" aria-labelledby="recordDialogTitle"><div class="dialog-heading"><div><span class="eyebrow">SAVED RECORD</span><h2 id="recordDialogTitle">已保存的更换记录</h2></div><button id="closeDialogButton" class="dialog-close" type="button" aria-label="关闭记录">×</button></div><p id="recordDialogMeta" class="dialog-meta"></p><p class="dialog-note">这里读取的是已保存记录，不会再次修改账号。</p><label for="historyResultInput" class="field-label">完整账号结果</label><div class="input-wrap textarea-wrap"><textarea id="historyResultInput" rows="3" readonly class="secret-masked" autocomplete="off" spellcheck="false"></textarea><button id="toggleHistoryResult" class="visibility-button" type="button" aria-label="显示历史结果" aria-pressed="false"><svg class="icon"><use href="#i-eye"/></svg></button></div><div class="dialog-actions"><button id="copyHistoryResult" class="button button-primary" type="button">复制结果</button><button id="downloadHistoryResult" class="button button-secondary" type="button">下载结果</button></div></dialog>
+  <dialog id="relaySavedAccountDialog" class="record-dialog" aria-labelledby="relaySavedDetailTitle">
+    <div class="dialog-heading">
+      <h2 id="relaySavedDetailTitle">已保存的账号资料</h2>
+      <button id="relaySavedDetailClose" class="dialog-close" type="button" aria-label="关闭资料" autofocus>×</button>
+    </div>
+    <p id="relaySavedDetailNotice" class="relay-message" role="status"></p>
+    <button id="relaySavedDetailRetry" class="text-button" type="button" hidden>重新读取</button>
+    <div id="relaySavedDetailFields" class="relay-fields relay-saved-detail-fields" hidden>
+      <div>
+        <label for="relaySavedDetailEmail" class="field-label">邮箱</label>
+        <div class="relay-edit-row">
+          <input id="relaySavedDetailEmail" type="text" readonly autocomplete="off" spellcheck="false">
+          <button id="relaySavedCopyEmail" class="button button-secondary" type="button">复制邮箱</button>
+        </div>
+      </div>
+      <div>
+        <label for="relaySavedDetailPassword" class="field-label">密码</label>
+        <div class="relay-edit-row">
+          <input id="relaySavedDetailPassword" type="text" readonly autocomplete="off" spellcheck="false">
+          <button id="relaySavedCopyPassword" class="button button-secondary" type="button">复制密码</button>
+        </div>
+      </div>
+      <div>
+        <label for="relaySavedDetailSecret" class="field-label">2FA 密钥</label>
+        <div class="relay-edit-row">
+          <input id="relaySavedDetailSecret" type="text" readonly autocomplete="off" spellcheck="false">
+          <button id="relaySavedCopySecret" class="button button-secondary" type="button">复制密钥</button>
+        </div>
+      </div>
+      <div id="relaySavedDetailLineWrap" hidden>
+        <label for="relaySavedDetailLine" class="field-label">完整资料</label>
+        <textarea id="relaySavedDetailLine" class="relay-textarea" rows="2" readonly autocomplete="off" spellcheck="false"></textarea>
+      </div>
+      <div class="dialog-actions">
+        <button id="relaySavedCopyLine" class="button button-primary" type="button">复制完整资料</button>
+      </div>
+    </div>
+  </dialog>
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   <noscript><div class="noscript-message">请启用浏览器 JavaScript 后使用本地工具。</div></noscript>
 </body>

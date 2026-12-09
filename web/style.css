@@ -23,8 +23,10 @@ textarea,select{font:inherit}textarea{resize:vertical}textarea:focus-visible,sel
 .relay-card .card-heading{margin-bottom:20px}
 .relay-notice{padding:14px 16px;line-height:1.7}
 .relay-fields{display:grid;grid-template-columns:minmax(0,1fr);gap:13px}
-.relay-fields input,.relay-fields select,.relay-textarea,.relay-finish input,.reauth-search input{display:block;width:100%;min-width:0;min-height:42px;padding:9px 12px;border:1px solid #dfe7dc;border-radius:7px;font:inherit;font-size:13px;color:#425e48;background:#fcfdfb}
-.relay-fields input:focus,.relay-fields select:focus,.relay-textarea:focus,.relay-finish input:focus,.reauth-search input:focus{border-color:#7baf92;outline:none;box-shadow:0 0 0 3px #eaf4ed}
+.relay-fields input,.relay-fields select,.relay-textarea,.relay-finish input,.reauth-search input,.task-concurrency-field input{display:block;width:100%;min-width:0;min-height:42px;padding:9px 12px;border:1px solid #dfe7dc;border-radius:7px;font:inherit;font-size:13px;color:#425e48;background:#fcfdfb}
+.relay-fields input:focus,.relay-fields select:focus,.relay-textarea:focus,.relay-finish input:focus,.reauth-search input:focus,.task-concurrency-field input:focus{border-color:#7baf92;outline:none;box-shadow:0 0 0 3px #eaf4ed}
+.task-concurrency-field{margin:16px 0}
+.task-concurrency-field input{max-width:120px}
 .relay-textarea{resize:vertical;min-height:74px;line-height:1.6}
 .relay-message{font-size:12px;line-height:1.7;color:#5c7062;margin-top:8px;overflow-wrap:anywhere}
 .relay-message:empty{display:none}
@@ -121,6 +123,10 @@ textarea,select{font:inherit}textarea{resize:vertical}textarea:focus-visible,sel
 .history-table .table-action+.table-action{margin-left:10px}
 .imported-table .record-table{min-width:480px}
 .imported-table td{overflow-wrap:anywhere}
+.relay-saved-account-search{margin-top:12px;max-width:420px}
+.relay-saved-detail-fields{margin-top:16px}
+.relay-saved-detail-fields input,.relay-saved-detail-fields textarea{font-family:"Cascadia Code",Consolas,monospace}
+.relay-saved-detail-fields .dialog-actions{margin-top:4px}
 #reauthImportedList{margin-top:14px}
 #reauthImportSection h3{margin-top:0}
 
@@ -200,6 +206,7 @@ textarea,select{font:inherit}textarea{resize:vertical}textarea:focus-visible,sel
 .register-history{margin-top:20px}
 .result-selection-bar{display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin:12px 0 16px;padding:12px 14px;border:1px solid var(--border);border-radius:9px;background:#f8fbf9}
 .result-selection-count,.result-selection-hint{font-size:12px;color:#5c7062;line-height:1.7}
+.resume-actions{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
 .result-selection-hint{margin:-5px 0 14px}
 .result-select{width:16px;height:16px;flex:0 0 16px;margin:2px 0 0;accent-color:var(--green);cursor:pointer}
 .result-select:disabled{cursor:not-allowed;opacity:.45}

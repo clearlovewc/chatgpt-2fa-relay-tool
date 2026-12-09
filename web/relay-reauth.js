@@ -10,10 +10,10 @@
   const accountId = (value) => Number.isSafeInteger(value) && value > 0;
   const displayTime = (seconds) => Number(seconds) > 0 ? new Date(seconds * 1000).toLocaleString('zh-CN') : '';
 
-  window.createRelayReauthView = ({request, onChange, sessionExpired, getDetectionSettings, onImported}) => {
+  window.createRelayReauthView = ({request, onChange, sessionExpired, getDetectionSettings, onImported, onRecords}) => {
     const elements = [
       'Capability', 'Content', 'SearchForm', 'Search', 'SearchButton', 'Notice', 'CandidateList',
-      'CandidateTable', 'CandidateRows', 'Pages', 'PageInfo', 'Prev', 'Next', 'Submit', 'Selected',
+      'CandidateTable', 'CandidateRows', 'Pages', 'PageInfo', 'Prev', 'Next', 'TaskConcurrencyField', 'TaskConcurrency', 'Submit', 'Selected',
       'ClearSelection', 'Progress', 'ProgressBadge', 'ProgressMessage', 'Stop', 'Cancel', 'ResultRows',
       'ImportCapability', 'ImportForm', 'ImportInput', 'ImportSave', 'ImportStart', 'ImportNotice',
       'ImportedList', 'ImportedCount', 'ImportedRows',
@@ -36,6 +36,8 @@
     let importNotice = '';
     let importReadError = '';
     let importedRecords = [];
+    let recordsLoaded = false;
+    let recordsLoading = false;
     let importBusy = false;
     let recordsRevision = 0;
     let importEpoch = 0;
@@ -43,6 +45,7 @@
     const running = () => batch?.status === 'running';
     const available = () => context.supported === true && context.online && context.canSend;
     const canSelect = () => available() && checkedBatch && context.connection && !busy && !importBusy && !running() && !submission;
+    const concurrencyValid = () => !context.concurrencySupported || ui.TaskConcurrency.validity.valid;
     const post = (path, body) => request(`/api/relay/${path}`, {method: 'POST', body, timeout: 30000});
 
     function render() {
@@ -61,7 +64,9 @@
       ui.CandidateList.hidden = !candidates;
       ui.Prev.disabled = !canSelect() || !candidates || candidates.page <= 1;
       ui.Next.disabled = !canSelect() || !candidates || candidates.page >= candidates.pages;
-      ui.Submit.disabled = !((canSelect() && selected.size) || (available() && submission && !busy && !running()));
+      ui.TaskConcurrencyField.hidden = !context.concurrencySupported;
+      ui.TaskConcurrency.disabled = !context.concurrencySupported || !canSelect();
+      ui.Submit.disabled = !((canSelect() && selected.size && concurrencyValid()) || (available() && submission && !busy && !running()));
       ui.Submit.textContent = busy === 'submit' ? '正在提交…' : submission ? '核对并重试提交' : '重授权并启用调用';
       ui.Selected.textContent = `已选 ${selected.size} 个账号`;
       ui.ClearSelection.hidden = selected.size === 0;
@@ -100,15 +105,24 @@
       }));
     }
 
+    function publishRecords() {
+      onRecords?.({records: importedRecords, loading: recordsLoading, loaded: recordsLoaded, error: importReadError});
+    }
+
     async function refreshImportedRecords() {
       if (context.importSupported !== true || !context.online || !context.visible) return;
       const epoch = importEpoch;
       const currentRead = ++recordsRevision;
+      recordsLoading = true;
+      publishRecords();
       try {
         const data = await request('/api/relay/reauth-history');
         if (epoch !== importEpoch || currentRead !== recordsRevision) return;
-        if (!Array.isArray(data?.records)) throw new Error('Invalid account records');
+        if (!Array.isArray(data?.records) || data.records.some(record => typeof record?.email !== 'string')) {
+          throw new Error('Invalid account records');
+        }
         importedRecords = data.records;
+        recordsLoaded = true;
         importReadError = '';
         renderImportedRecords();
       } catch (error) {
@@ -116,8 +130,25 @@
           importReadError = message(error, '暂时无法读取已保存的账号资料。');
         }
       } finally {
-        renderImport();
+        if (epoch === importEpoch && currentRead === recordsRevision) {
+          recordsLoading = false;
+          publishRecords();
+          renderImport();
+        }
       }
+    }
+
+    function imported(data) {
+      if (busy === 'search') {
+        revision += 1;
+        busy = '';
+        notice = '';
+      }
+      selected.clear();
+      candidates = null;
+      renderCandidates();
+      onImported?.(data);
+      return refreshImportedRecords();
     }
 
     async function importAccounts(startDetection) {
@@ -145,15 +176,11 @@
           throw new Error('Invalid import result');
         }
         ui.ImportInput.value = '';
-        selected.clear();
-        candidates = null;
-        renderCandidates();
         importNotice = `已保存：新增 ${data.imported} 个，更新 ${data.updated} 个，未变化 ${data.unchanged} 个。`;
         importNotice += data.detection_error ? ` ${data.detection_error}`
           : data.detection_started ? ' 已启动检测，结果和恢复进度显示在上方自动检查区。'
             : ' 自动检测会使用这些资料；也可在上方开启或立即检查。';
-        onImported?.(data);
-        await refreshImportedRecords();
+        await imported(data);
       } catch (error) {
         if (epoch === importEpoch && !sessionExpired(error)) {
           importNotice = message(error, '尚未确认导入结果，请查看已保存资料后重试。');
@@ -298,7 +325,8 @@
         const firstCheck = !checkedBatch;
         checkedBatch = true;
         showBatch(data.batch);
-        if (submission && batch && batch.id !== submission.previousBatchId &&
+        if (submission && batch && batch.id !== submission.previousBatchId && batch.source !== 'watch' &&
+            (batch.task_concurrency ?? 1) === (submission.body.task_concurrency ?? 1) &&
             batch.items?.length === submission.body.items.length && submission.body.items.every((item) =>
               batch.items.some((saved) => item.account_id === saved.account_id && item.record_id === saved.record_id))) {
           submission = null;
@@ -376,13 +404,14 @@
     }
 
     async function submit() {
-      if (busy || running() || !available() || (!submission && (!canSelect() || !selected.size))) return;
+      if (busy || running() || !available() || (!submission && (!canSelect() || !selected.size || !concurrencyValid()))) return;
       if (!submission) {
         submission = {
           previousBatchId: batch?.id,
           body: {connection_id: context.connection, request_id: window.crypto.randomUUID(),
                  items: Array.from(selected, ([account_id, record_id]) => ({account_id, record_id}))},
         };
+        if (context.concurrencySupported) submission.body.task_concurrency = ui.TaskConcurrency.valueAsNumber;
       }
       const currentRevision = ++revision;
       busy = 'submit';
@@ -455,6 +484,7 @@
     });
     ui.Prev.addEventListener('click', () => { if (candidates?.page > 1) search(candidates.page - 1); });
     ui.Next.addEventListener('click', () => { if (candidates?.page < candidates?.pages) search(candidates.page + 1); });
+    ui.TaskConcurrency.addEventListener('input', render);
     ui.Submit.addEventListener('click', submit);
     ui.ClearSelection.addEventListener('click', () => { selected.clear(); render(); });
     ui.Stop.addEventListener('click', () => stop('stop'));
@@ -463,6 +493,8 @@
 
     return {
       refresh: () => refreshSoon(0),
+      refreshRecords: refreshImportedRecords,
+      imported,
       hasWork: () => running() || Boolean(submission) || importBusy,
       update(next) {
         const before = context;
@@ -496,8 +528,11 @@
         importNotice = '';
         importReadError = '';
         importedRecords = [];
+        recordsLoaded = false;
+        recordsLoading = false;
         ui.ImportInput.value = '';
         renderImportedRecords();
+        publishRecords();
         showBatch(null);
         refreshSoon(0);
       },

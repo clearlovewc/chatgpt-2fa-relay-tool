@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import httpx
 from fastapi.testclient import TestClient
-from private_state import load_private_state
+from private_state import load_private_state, save_private_state
 from registration_mail import MailboxReader, RegistrationError, codes_from_text
 from registration_manager import RegistrationManager, validate_profile
 from registration_profile import age_on, shanghai_today
@@ -114,6 +114,7 @@ class QueueChecks(unittest.TestCase):
         self.manager.initialize()
         lines = "fail@example.test----https://mail.example.test/private-one\n\nok@example.test----https://mail.example.test/private-two"
         batch = self.manager.submit(lines, "request_identifier_001")
+        self.assertEqual(batch["task_concurrency"], 1)
         again = self.manager.submit(lines, "request_identifier_001")
         self.assertEqual(batch["id"], again["id"])
         public = str(self.manager.snapshot())
@@ -227,6 +228,131 @@ class QueueChecks(unittest.TestCase):
         self.assertEqual(following["checkpoint"], {})
         self.assertEqual(self.manager.results(batch["id"])["count"], 0)
 
+    def test_parallel_slots_skip_busy_mailboxes_and_refill_after_failure(self):
+        second_slot = threading.Event()
+        release_failure = threading.Event()
+        refilled = threading.Event()
+        active = set()
+        peak = 0
+
+        async def runner(task, *_):
+            nonlocal peak
+            name = task["email"].split("@")[0]
+            self.calls.append(name)
+            active.add(name)
+            peak = max(peak, len(active))
+            try:
+                if name == "first":
+                    await asyncio.to_thread(self.release.wait, 5)
+                elif name == "same-inbox":
+                    self.assertNotIn("first", active)
+                elif name == "fails":
+                    second_slot.set()
+                    await asyncio.to_thread(release_failure.wait, 5)
+                    raise RegistrationError("模拟验证码有误", stage="mailbox")
+                elif name == "next":
+                    self.assertIn("first", active)
+                    refilled.set()
+                return {"email": task["email"], "secret": SECRET, "password_verified": True, "totp_verified": True}
+            finally:
+                active.remove(name)
+
+        self.manager = RegistrationManager(self.root / "registration.dpapi", runner=runner)
+        lines = "\n".join(("first@example.test----https://mail.example.test/shared",
+                           "same-inbox@example.test----https://MAIL.example.test:443/shared#entry",
+                           "fails@example.test----https://mail.example.test/unique",
+                           "next@example.test----https://mail.example.test/other"))
+        batch = self.manager.submit(lines, "request_parallel_slots", task_concurrency=2)
+        try:
+            self.assertEqual(batch["task_concurrency"], 2)
+            self.assertTrue(second_slot.wait(3))
+            self.assertEqual(self.calls, ["first", "fails"])
+            with self.assertRaisesRegex(RegistrationError, "同一提交标识"):
+                self.manager.submit(lines, "request_parallel_slots", task_concurrency=3)
+            release_failure.set()
+            self.assertTrue(refilled.wait(3))
+            self.assertEqual(self.calls, ["first", "fails", "next"])
+        finally:
+            release_failure.set()
+            self.release.set()
+        self.wait()
+        self.assertEqual(peak, 2)
+        self.assertEqual(self.calls, ["first", "fails", "next", "same-inbox"])
+        states = self.manager.snapshot()["batches"][0]["items"]
+        self.assertEqual([item["status"] for item in states], ["success", "success", "failed", "success"])
+        exported = self.manager.results(batch["id"])["text"].splitlines()
+        self.assertEqual([line.split("----")[0] for line in exported],
+                         ["first@example.test", "same-inbox@example.test", "next@example.test"])
+
+    def test_parallel_pause_and_storage_failure_allow_checkpoint_resume(self):
+        for moment in ("explicit_stop", "website_verification", "storage_failure"):
+            with self.subTest(moment=moment):
+                self.release.clear()
+                self.calls.clear()
+                first_run = threading.Event()
+                second_run = threading.Event()
+                path = self.root / f"{moment}.dpapi"
+                failure_active = False
+
+                async def runner(task, progress, checkpoint, stopped):
+                    name = task["email"].split("@")[0]
+                    self.calls.append(name)
+                    if name == "first" and task["checkpoint"].get("password_registered"):
+                        self.assertEqual(task["password"], original_password)
+                        return {"email": task["email"], "secret": SECRET, "password_verified": True, "totp_verified": True}
+                    checkpoint({"password_registered": True})
+                    if name == "first":
+                        first_run.set()
+                        await asyncio.to_thread(second_run.wait, 4)
+                        await asyncio.to_thread(self.release.wait, 4)
+                        if moment == "website_verification":
+                            raise RegistrationError("模拟网站验证超时", status="needs_verification", stage="website_verification")
+                        if moment == "storage_failure":
+                            checkpoint({"undurable": True})
+                    else:
+                        second_run.set()
+                    while not stopped():
+                        await asyncio.sleep(.005)
+                    raise RegistrationError("模拟保留进度并停止", status="interrupted", stage="paused")
+
+                def save(location, data):
+                    if failure_active:
+                        raise OSError("offline storage failure")
+                    return save_private_state(location, data)
+
+                self.manager = RegistrationManager(path, runner=runner)
+                with patch('registration_manager.save_private_state', side_effect=save):
+                    try:
+                        lines = "\n".join(f"{name}@example.test----https://mail.example.test/{name}"
+                                          for name in ("first", "second", "queued"))
+                        batch = self.manager.submit(lines, f"request_pause_{moment}", task_concurrency=2)
+                        self.assertTrue(first_run.wait(3))
+                        self.assertTrue(second_run.wait(3))
+                        saved = load_private_state(path)["batches"][0]["items"]
+                        original_password = saved[0]["password"]
+                        if moment == "explicit_stop":
+                            self.manager.stop(batch["id"])
+                        if moment == "storage_failure":
+                            failure_active = True
+                        self.release.set()
+                        self.wait()
+                        self.assertEqual(self.calls, ["first", "second"])
+                        items = self.manager.snapshot()["batches"][0]["items"]
+                        first_status = "needs_verification" if moment == "website_verification" else "interrupted"
+                        self.assertEqual([item["status"] for item in items], [first_status, "interrupted", "interrupted"])
+                        recorded = load_private_state(path)["batches"][0]["items"]
+                        self.assertEqual(recorded[0]["checkpoint"], {"password_registered": True})
+                        self.assertEqual(recorded[2]["checkpoint"], {})
+                        failure_active = False
+                        self.manager.resume(items[0]["id"])
+                        self.wait()
+                        self.assertEqual(self.calls, ["first", "second", "first"])
+                        self.assertEqual(self.manager.results(batch["id"])["count"], 1)
+                    finally:
+                        failure_active = False
+                        self.release.set()
+                        self.manager.close()
+
     def test_api_auth_local_queue_and_mutual_exclusion(self):
         desk = RelayDesk(site_store=RelaySiteStore(self.root / "sites.dpapi"))
         app = create_app(history_path=self.root/"history.dpapi", result_path=self.root/"result.txt",
@@ -236,7 +362,7 @@ class QueueChecks(unittest.TestCase):
             self.manager = app.state.registration
             self.assertEqual(client.get("/api/registration").status_code, 401)
             boot = client.get("/api/bootstrap").json()
-            self.assertEqual(boot["registration_version"], 7)
+            self.assertEqual(boot["registration_version"], 8)
             client.headers["x-local-token"] = boot["token"]
             payload = {"lines":"api@example.test----https://mail.example.test/private", "request_id":"request_identifier_api"}
             rejected = client.post("/api/registration/batches", json={**payload, "profiles": {
@@ -244,9 +370,14 @@ class QueueChecks(unittest.TestCase):
             }})
             self.assertEqual(rejected.status_code, 422)
             self.assertIn("无需姓名或生日", rejected.text)
+            for bad_concurrency in (0, 21, True, 1.5, "3"):
+                rejected = client.post("/api/registration/batches", json={**payload, "task_concurrency": bad_concurrency})
+                self.assertEqual(rejected.status_code, 422)
             self.assertFalse(self.manager.snapshot()["batches"])
+            payload["task_concurrency"] = 2
             response = client.post("/api/registration/batches", json=payload)
             self.assertEqual(response.status_code, 202, response.text)
+            self.assertEqual(response.json()["batch"]["task_concurrency"], 2)
             same = client.post("/api/registration/batches", json=payload)
             self.assertEqual(same.json()["batch"]["id"], response.json()["batch"]["id"])
             self.assertTrue(app.state.watch._busy())

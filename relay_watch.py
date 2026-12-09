@@ -15,6 +15,7 @@ _MAX_PAGES = 100
 _MAX_SCAN_SECONDS = 90
 _SITE_ID = re.compile(r'[0-9a-f]{32}')
 _EMAIL = re.compile(r"[a-zA-Z0-9.!#$%&'*+/=?^_{|}~-]{1,64}@[a-zA-Z0-9.-]{1,189}")
+_MISSING_LOCAL_CREDENTIALS = '本机没有可用的账号资料，请先导入该邮箱的当前密码和 2FA。'
 _TERMINAL_ACCOUNT_ERRORS = {
     'account_deleted': '登录服务确认账号已删除。自动尝试已暂停。',
     'account_banned': '登录服务提示账号已被封禁或暂停。自动尝试已暂停。',
@@ -29,7 +30,7 @@ _TERMINAL_ERROR_CODES = {
 
 def _empty_state():
     return {
-        'enabled': False, 'site_id': None, 'interval_minutes': _DEFAULT_MINUTES,
+        'enabled': False, 'site_id': None, 'interval_minutes': _DEFAULT_MINUTES, 'task_concurrency': 1,
         'last_scan_at': None, 'last_success_at': None, 'next_scan_at': None,
         'status': 'disabled', 'message': '自动检查与恢复未开启。',
         'last_counts': {'unauthorized': 0, 'eligible': 0, 'blocked': 0},
@@ -71,9 +72,11 @@ class RelayWatchManager:
             saved = data.get('relay_watch', {})
             if saved:
                 site_id, interval = saved.get('site_id'), saved.get('interval_minutes')
+                task_concurrency = saved.get('task_concurrency', 1)
                 if (site_id is not None and (not isinstance(site_id, str) or not _SITE_ID.fullmatch(site_id))
                         or type(interval) is not int or not 1 <= interval <= 60
-                        or type(saved.get('enabled')) is not bool):
+                        or type(saved.get('enabled')) is not bool
+                        or type(task_concurrency) is not int or not 1 <= task_concurrency <= 20):
                     raise RelayError(503, '自动恢复设置无法读取，请保留本机记录。')
                 self._state.update({key: deepcopy(saved[key]) for key in self._state if key in saved})
             state = deepcopy(self._state)
@@ -108,16 +111,18 @@ class RelayWatchManager:
             state['running'] = self._running or state['active_batch_id'] is not None
             return state
 
-    def validate_configuration(self, enabled, site_id, interval_minutes):
+    def validate_configuration(self, enabled, site_id, interval_minutes, task_concurrency=1):
         if type(enabled) is not bool or type(interval_minutes) is not int or not 1 <= interval_minutes <= 60:
             raise RelayError(422, '请选择开关状态及 1 至 60 分钟的检查间隔。')
+        if type(task_concurrency) is not int or not 1 <= task_concurrency <= 20:
+            raise RelayError(422, '请填写 1 至 20 之间的任务并发数。')
         if site_id is not None and (not isinstance(site_id, str) or not _SITE_ID.fullmatch(site_id)):
             raise RelayError(422, '请选择有效的已保存站点。')
         if enabled and not any(site['id'] == site_id for site in self._desk.list_sites()['sites']):
             raise RelayError(422, '请先保存并选择要自动恢复的中转站。')
 
-    def configure(self, enabled, site_id, interval_minutes):
-        self.validate_configuration(enabled, site_id, interval_minutes)
+    def configure(self, enabled, site_id, interval_minutes, task_concurrency=1):
+        self.validate_configuration(enabled, site_id, interval_minutes, task_concurrency)
         with self._condition:
             if self._closing or self._storage_failed:
                 raise RelayError(503, '本机工具正在退出或无法保存记录，请先处理后台提示。')
@@ -128,9 +133,10 @@ class RelayWatchManager:
                 state.update(accounts=[], last_scan_at=None, last_success_at=None,
                              last_counts={'unauthorized': 0, 'eligible': 0, 'blocked': 0})
             state.update(enabled=enabled, site_id=site_id, interval_minutes=interval_minutes,
+                         task_concurrency=task_concurrency,
                          status='scheduled' if enabled else 'disabled',
                          next_scan_at=self._clock() if enabled else None,
-                         message='已开启自动检查与恢复。' if enabled else '自动恢复已关闭，当前账号结束后不再开始其他账号。')
+                         message='已开启自动检查与恢复。' if enabled else '自动恢复已关闭，已开始的账号结束后不再开始其他账号。')
             self._event(state, 'settings', state['message'])
             self._save_locked(state)
             self._revision += 1
@@ -149,10 +155,24 @@ class RelayWatchManager:
             if self._state['active_attempt']:
                 raise RelayError(409, '当前恢复任务尚未结束，请稍后重新启动检测。')
             state = deepcopy(self._state)
+            missing = [row for row in state['accounts'] if row.get('reason') == _MISSING_LOCAL_CREDENTIALS
+                       and row.get('email', '').casefold() in addresses]
             state['retry_accounts'] = [row for row in state['retry_accounts'] if not (
                 row.get('email', '').casefold() in addresses and row.get('status') == 'error'
                 and row.get('terminal_stage') not in _TERMINAL_ACCOUNT_ERRORS
                 and not row.get('reason', '').startswith('登录需要人工确认'))]
+            available = {record['email'].casefold() for record in self._history.relay_history()['records']}
+            if missing:
+                now = self._clock()
+                restrictions = {row['account_id']: row['reason'] for row in state['retry_accounts']
+                                if row['site_id'] == state['site_id']
+                                and (row['paused'] or (row.get('next_retry_at') or 0) > now)}
+                for row in missing:
+                    if row['email'].casefold() in available:
+                        row['reason'] = restrictions.get(row['account_id'], '账号资料已保存在本机，等待重新检查。')
+            if addresses & available and state['enabled'] and state['status'] != 'paused':
+                state.update(next_scan_at=self._clock(), status='scheduled',
+                             message='账号资料已更新，已安排重新检查。')
             self._event(state, 'credentials', f'已更新 {len(addresses)} 个账号的登录资料。')
             self._save_locked(state)
             self._revision += 1
@@ -191,8 +211,7 @@ class RelayWatchManager:
             return {'watch': self.snapshot()}
 
     def _busy(self):
-        rotation = self._history.snapshot()
-        return ((rotation and rotation.get('status') == 'running') or self._reauth.is_active()
+        return (self._history.is_active() or self._reauth.is_active()
                 or self._desk.has_active_login() or self._external_busy())
 
     def _run(self):
@@ -290,7 +309,7 @@ class RelayWatchManager:
                     if not row['eligible']:
                         row['reason'] = row['reason'] or '原账号有其他限制，请在中转站核对。'
                     elif not record:
-                        row.update(eligible=False, reason='本机没有可用的账号资料，请先导入该邮箱的当前密码和 2FA。')
+                        row.update(eligible=False, reason=_MISSING_LOCAL_CREDENTIALS)
                     elif retry and retry['paused']:
                         row.update(eligible=False, reason=retry['reason'])
                     elif retry and (retry.get('next_retry_at') or 0) > now:
@@ -320,7 +339,8 @@ class RelayWatchManager:
                 state.update(active_attempt=attempt, status='restoring', message='已保存恢复计划，正在自动重授权。')
                 self._save_locked(state)
                 try:
-                    batch = self._reauth.submit(cid, selection, attempt['request_id'], _source='watch')['batch']
+                    batch = self._reauth.submit(cid, selection, attempt['request_id'],
+                                               task_concurrency=state['task_concurrency'], _source='watch')['batch']
                 except Exception:
                     batch = self._find_attempt(self._history.store.read(), attempt)
                     if batch is None:

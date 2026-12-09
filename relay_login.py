@@ -423,22 +423,39 @@ async def _drive_page(context, page, auth_url, email, password, secret, *, expec
     raise LoginError("自动登录等待超时，请查看最后的登录阶段后重新开始。")
 
 
+async def _wait_for_cancellation(cancelled: threading.Event) -> None:
+    while not cancelled.is_set():
+        await asyncio.sleep(0.2)
+
+
 async def run_login(auth_url, email, password, secret, *, expected_workspace_id="", business_only=True,
                     on_progress, on_callback, cancelled: threading.Event, timeout=300):
     if not _valid_auth_url(auth_url):
         raise LoginError("授权链接校验未通过，未启动登录。")
+    if cancelled.is_set():
+        return None
     from playwright.async_api import async_playwright
     on_progress("launching", MESSAGES["launching"])
     try:
         async with async_playwright() as driver:
             browser = await driver.chromium.launch(channel="chrome", headless=False)
             try:
+                if cancelled.is_set():
+                    return None
                 context = await browser.new_context(locale="zh-CN")
                 page = await context.new_page()
                 page.set_default_timeout(8000)
-                return await _drive_page(context, page, auth_url, email, password, secret,
+                login = asyncio.create_task(_drive_page(context, page, auth_url, email, password, secret,
                     expected_workspace_id=expected_workspace_id, business_only=business_only,
-                    on_progress=on_progress, on_callback=on_callback, cancelled=cancelled, timeout=timeout)
+                    on_progress=on_progress, on_callback=on_callback, cancelled=cancelled, timeout=timeout))
+                cancellation = asyncio.create_task(_wait_for_cancellation(cancelled))
+                try:
+                    await asyncio.wait((login, cancellation), return_when=asyncio.FIRST_COMPLETED)
+                    return login.result() if login.done() else None
+                finally:
+                    login.cancel()
+                    cancellation.cancel()
+                    await asyncio.gather(login, cancellation, return_exceptions=True)
             finally:
                 await browser.close()
     except LoginError:

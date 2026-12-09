@@ -8,11 +8,11 @@ import tempfile
 import time
 from urllib.parse import urlsplit
 
-from playwright.async_api import async_playwright, TimeoutError as BrowserTimeout
+from playwright.async_api import async_playwright, Error as BrowserError, TimeoutError as BrowserTimeout
 
 from registration_browser import (
     RegistrationTrace, _EMAIL_LOGIN, _service_error, checked_page_url, code_fields,
-    drive, enable_factor, named, page_json, submit_form, submit_observed, visible,
+    drive, enable_factor, named, navigation_interrupted, page_json, submit_form, submit_observed, visible,
     website_verification_visible,
 )
 from registration_mail import MailboxReader, RegistrationError
@@ -93,18 +93,36 @@ async def password_fields(page):
     return result
 
 
-async def set_password(page, task, mailbox, progress, checkpoint, stopped, trace, *, timeout=100):
+async def open_settings(page, section):
+    parsed = checked_page_url(page)
+    if parsed.hostname != "chatgpt.com":
+        raise RegistrationError("当前页面尚未回到 ChatGPT，暂时无法打开账号设置。", stage="password_settings")
+    # Settings are a route in the current document. Keep its path, query and
+    # browser state instead of loading the homepage again after login.
+    opened = await page.evaluate("""section => {
+        if (location.origin !== 'https://chatgpt.com') return false;
+        location.hash = 'settings/' + section;
+        return true;
+    }""", section)
+    if not opened:
+        raise RegistrationError("打开设置期间页面发生跳转，请从原任务继续。", stage="password_settings")
+
+
+async def set_password(page, task, mailbox, progress, checkpoint, stopped, trace, *, timeout=100, verification_timeout=300):
     baseline = await mailbox.baseline()
     progress("password_settings", "正在打开账号设置，添加或更新已保存的密码。")
-    await page.goto("https://chatgpt.com/#settings/Account", wait_until="domcontentloaded", timeout=40000)
+    await open_settings(page, "Account")
     deadline = time.monotonic() + timeout
     actions = set()
     context = page.context
     previous_pages = set(context.pages)
     challenge_started = None
+    challenge_elapsed = 0
     while time.monotonic() < deadline or challenge_started is not None:
         if stopped():
             raise RegistrationError("任务已暂停，已有资料已保存。", status="interrupted", stage="password_settings")
+        if challenge_started is not None and challenge_elapsed + time.monotonic() - challenge_started >= verification_timeout:
+            raise RegistrationError("账号设置页的网站验证尚未完成，任务与后续队列已暂停。", status="needs_verification", stage="website_verification")
         new_pages = [candidate for candidate in context.pages if candidate not in previous_pages and not candidate.is_closed()]
         if new_pages:
             page = new_pages[-1]
@@ -112,31 +130,48 @@ async def set_password(page, task, mailbox, progress, checkpoint, stopped, trace
             trace.attach(page)
             if page.url == "about:blank":
                 await page.wait_for_url(lambda url: str(url) != "about:blank", timeout=10000)
-        parsed = checked_page_url(page)
-        body = await page.locator("body").inner_text(timeout=6000)
-        if await website_verification_visible(page, body[:7000], trace):
+        document_url = page.url
+        try:
+            parsed = checked_page_url(page)
+            body = await page.locator("body").inner_text(timeout=6000)
+            challenge_visible = await website_verification_visible(page, body[:7000], trace)
+            fields = [] if challenge_visible else await password_fields(page)
+            code = None if challenge_visible else await code_fields(page)
+            control = None
+            if not challenge_visible and (challenge_started is not None or "open_password" not in actions):
+                control = await password_control(page)
+        except BrowserError as error:
+            # A challenge may replace the document or briefly leave it empty.
+            # Retry only observation, while retaining the same window and limits.
+            if not page.is_closed() and (isinstance(error, BrowserTimeout)
+                    or page.url != document_url or navigation_interrupted(error)):
+                checked_page_url(page)
+                await asyncio.sleep(.5)
+                continue
+            raise
+        if page.url != document_url:
+            continue
+        if challenge_visible:
             if challenge_started is None:
                 challenge_started = time.monotonic()
+                trace.data["challenge_waits"] += 1
                 trace.data["website_verification_pending"] = True
                 trace.save()
-                progress("website_verification", "账号设置页要求网站验证，已保留当前窗口和资料，等待官网进入下一步。")
-            if time.monotonic() - challenge_started >= 300:
-                raise RegistrationError("账号设置页的网站验证尚未完成，任务与后续队列已暂停。", status="needs_verification", stage="website_verification")
+                progress("website_verification", "账号设置页要求网站验证，请在当前 Chrome 窗口完成，工具会等待并继续。")
             await asyncio.sleep(1)
             continue
-        fields = await password_fields(page)
-        code = await code_fields(page)
         if challenge_started is not None:
             # A blank loading document is not evidence of verification completing.
-            if not fields and not code and not await password_control(page):
-                if time.monotonic() - challenge_started >= 300:
-                    raise RegistrationError("网站验证后尚未显示账号设置页面，任务已暂停。", status="needs_verification", stage="website_verification")
+            if not fields and not code and not control:
                 await asyncio.sleep(1)
                 continue
-            deadline += time.monotonic() - challenge_started
+            waited = time.monotonic() - challenge_started
+            challenge_elapsed += waited
+            deadline += waited
             challenge_started = None
             trace.data["website_verification_pending"] = False
             trace.save()
+            progress("resuming", "官网已显示账号设置页面，正在继续。")
         if code and (parsed.path, "code") not in actions:
             if "mfa" in parsed.path:
                 raise RegistrationError("账号设置要求原有 2FA，本任务没有该验证资料，未覆盖已有绑定。", status="needs_info", stage="existing_mfa")
@@ -197,23 +232,23 @@ async def set_password(page, task, mailbox, progress, checkpoint, stopped, trace
             progress("password_saved", "官网已接受密码设置，正在重新登录核对保存的密码。")
             return
         if "open_password" not in actions:
-            control = await password_control(page)
             if control:
                 actions.add("open_password")
                 await control.click(timeout=8000)
                 await asyncio.sleep(.5)
                 continue
-        if "open_password" not in actions and "security" not in actions and time.monotonic() > deadline - timeout + 12:
+        if (parsed.hostname == "chatgpt.com" and "open_password" not in actions
+                and "security" not in actions and time.monotonic() > deadline - timeout + 12):
             # The website also places Password in Security in some layouts.
             actions.add("security")
-            await page.goto("https://chatgpt.com/#settings/Security", wait_until="domcontentloaded", timeout=30000)
+            await open_settings(page, "Security")
         await asyncio.sleep(.5)
     raise RegistrationError("未能在官网账号设置中完成密码设置，已有资料已保存。", status="needs_info", stage="password_settings")
 
 
 async def run_account_setup(task, progress, checkpoint, stopped):
     state = task["checkpoint"]
-    checkpoint({"form_engine": "existing_account_shared_chrome_v3"})
+    checkpoint({"form_engine": "existing_account_shared_chrome_v4"})
     mailbox = MailboxReader(task["inbox_url"])
     trace = RegistrationTrace(checkpoint)
     try:

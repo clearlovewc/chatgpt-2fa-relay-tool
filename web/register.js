@@ -2,8 +2,12 @@
   'use strict';
   window.createRegistrationView = ({request, reconnect}) => {
     const el = name => document.getElementById('register' + name);
-    const state = {online:false, supported:false, visible:false, active:false, busy:false, loading:false,
+    const state = {online:false, supported:false, concurrencySupported:false, visible:false, active:false, busy:false, loading:false,
       batches:[], timer:0, pending:null, result:'', resultVerified:false, reading:false};
+    const concurrencyInput = el('TaskConcurrency');
+    const maxTaskConcurrency = 20;
+    const taskConcurrency = () => state.concurrencySupported ? concurrencyInput.valueAsNumber : 1;
+    const validConcurrency = value => Number.isInteger(value) && value >= 1 && value <= maxTaskConcurrency;
     let selection;
     const statuses = {queued:'排队中',running:'处理中',success:'已验证',failed:'未完成',needs_info:'待补充资料',
       needs_verification:'需要网站验证',interrupted:'已暂停',cancelled:'已取消'};
@@ -36,10 +40,14 @@
     }
     function controls() {
       const parsed=parse(), invalid=parsed.errors.length>0;
-      el('InputHint').textContent=invalid?parsed.errors.slice(0,6).join('\n'):parsed.rows.length?`已识别 ${parsed.rows.length} 个任务，按输入顺序处理。`:'每行一个任务，最多 100 条。URL 应直接显示验证码或邮件正文。';
+      const invalidConcurrency = !validConcurrency(taskConcurrency());
+      el('InputHint').textContent=invalid?parsed.errors.slice(0,6).join('\n'):parsed.rows.length?`已识别 ${parsed.rows.length} 个任务。`:'每行一个任务，最多 100 条。URL 应直接显示验证码或邮件正文。';
       el('InputHint').dataset.error=String(invalid);
       el('Input').setAttribute('aria-invalid',String(invalid));
-      el('Start').disabled=!state.online||!state.supported||state.active||state.busy||invalid||!parsed.rows.length;
+      el('TaskConcurrencyField').hidden = !state.concurrencySupported;
+      concurrencyInput.disabled = !state.concurrencySupported || !state.online || state.active || state.busy;
+      concurrencyInput.setAttribute('aria-invalid', String(invalidConcurrency));
+      el('Start').disabled=!state.online||!state.supported||state.active||state.busy||invalid||invalidConcurrency||!parsed.rows.length;
       el('Start').textContent=state.busy?'正在提交':state.active?'账号设置队列处理中':state.pending?'确认并继续提交':'开始设置密码与 2FA';
       el('Refresh').disabled=!state.online||!state.supported||state.loading;
       el('Input').disabled=state.busy;
@@ -118,7 +126,8 @@
         const heading=node('div',undefined,'register-batch-heading');
         const when=new Date(batch.created_at*1000).toLocaleString('zh-CN',{hour12:false});
         const batchLabel=node('label',undefined,'checkbox-label');
-        batchLabel.append(selection.groupCheckbox(batch.id,batch.items),node('strong',`${when} · ${batch.items.length} 条`));
+        const concurrencyLabel = state.concurrencySupported ? ` · 并发 ${batch.task_concurrency ?? 1}` : '';
+        batchLabel.append(selection.groupCheckbox(batch.id,batch.items),node('strong',`${when} · ${batch.items.length} 条${concurrencyLabel}`));
         heading.append(batchLabel);
         const actions=node('div',undefined,'register-actions');
         if(batch.items.some(item=>item.has_result))actions.append(button('读取成功结果',()=>results(batch.id),'read'));
@@ -159,18 +168,30 @@
     el('Form').addEventListener('submit',async event=>{
       event.preventDefault();if(state.busy||state.active||!state.online||!state.supported)return;
       const parsed=parse();if(parsed.errors.length||!parsed.rows.length){controls();return;}
+      const concurrency = taskConcurrency();
+      if (!validConcurrency(concurrency)) {
+        say(`任务并发数须为 1 到 ${maxTaskConcurrency} 的整数。`);
+        controls();
+        return;
+      }
       const payload={lines:el('Input').value};
+      if (state.concurrencySupported) payload.task_concurrency = concurrency;
       const signature=JSON.stringify(payload);
       if(!state.pending||state.pending.signature!==signature)state.pending={request_id:crypto.randomUUID(),signature};
       payload.request_id=state.pending.request_id;
       state.busy=true;controls();
-      try {await request('/api/registration/batches',{method:'POST',body:payload});state.pending=null;say('任务已保存，后台会依次处理。');}
+      try {
+        await request('/api/registration/batches',{method:'POST',body:payload});
+        state.pending = null;
+        say(`任务已保存，后台最多同时处理 ${concurrency} 个账号。`);
+      }
       catch(error){
         if(error.status>=400&&error.status<500){state.pending=null;say(error.message);}
         else say('提交结果暂未确认，正在查询已保存的记录。再次提交会沿用同一标识，避免重复创建。');
       }finally{state.busy=false;await refresh();}
     });
     el('Input').addEventListener('input',controls);
+    concurrencyInput.addEventListener('input', controls);
     el('Refresh').addEventListener('click',refresh);
     el('Reveal').addEventListener('click',()=>{
       const visible=el('ResultText').classList.toggle('secret-masked')===false;
@@ -191,7 +212,12 @@
       enabled:()=>state.online&&state.supported&&!state.reading,onRead:selectedResults});
     controls();
     return {
-      setCapability(version){state.supported=version>=7;if(!state.supported)say('后台尚未加载本次账号设置更新，需要重新打开本机工具。');controls();},
+      setCapability(version) {
+        state.supported = version >= 7;
+        state.concurrencySupported = version >= 8;
+        if (!state.supported) say('后台尚未加载本次账号设置更新，需要重新打开本机工具。');
+        controls();
+      },
       setOnline(online){const changed=online!==state.online;state.online=online;controls();if(changed&&online&&state.visible)refresh();},
       setVisible(visible){state.visible=visible;if(visible)refresh();else clearTimeout(state.timer);}
     };

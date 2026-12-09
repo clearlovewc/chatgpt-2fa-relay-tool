@@ -1,7 +1,8 @@
-"""Persistent serial batches over the existing account rotation workflow."""
+"""Persistent batches over the existing account rotation workflow."""
 from __future__ import annotations
 
 import asyncio
+from contextlib import ExitStack
 from copy import deepcopy
 from datetime import datetime
 import hashlib
@@ -15,12 +16,19 @@ from fastapi import HTTPException
 
 import local_tool
 from history_store import HistoryStore
-from private_state import load_private_state
+from private_state import PrivateStateError, load_private_state
+from relay_admin import RelayError
 
 
 STATUSES = ("queued", "running", "waiting_confirmation", "success", "error", "skipped", "interrupted")
 TERMINAL = {"success", "error", "skipped"}
+RESUMABLE = {"queued", "waiting_confirmation", "error", "interrupted"}
+PENDING_PUSH = {"queued", "running", "interrupted"}
+MAX_TASK_CONCURRENCY = 20
+AUTO_PUSH_RELAY_VERSION = 1
+BATCH_SELECTION_VERSION = 1
 PERSISTENCE_ERROR = "本机历史记录保存失败，批次已暂停；请保留恢复文件，修复保存问题后继续。"
+RESUME_CONFLICT = "所选账号已有更新或其他未完成的操作，请到历史记录处理对应任务。"
 
 
 class BatchManager:
@@ -35,9 +43,12 @@ class BatchManager:
         self._store: HistoryStore | None = None
         self._lock = threading.RLock()
         self._thread: threading.Thread | None = None
+        self._worker_batch_id: str | None = None
         self._closing = False
-        self._blocked_record: str | None = None
+        self._blocked_records: set[str] = set()
         self._blocked_batch: str | None = None
+        self.relay_push = None
+        self._push_targets: dict[str, dict] = {}
 
     @property
     def store(self) -> HistoryStore:
@@ -126,12 +137,21 @@ class BatchManager:
     @staticmethod
     def _refresh_batch(data: dict, batch: dict, *, paused: bool = False) -> None:
         ids = set(batch["record_ids"])
+        scheduled = set(batch.get("run_record_ids", batch["record_ids"]))
         records = [record for record in data["records"] if record["id"] in ids]
         states = {record["status"] for record in records}
-        if "interrupted" in states or (paused and ("queued" in states or "running" in states)):
-            status, message = "interrupted", "批次已暂停，请检查记录后继续未完成任务。"
-        elif "running" in states or "queued" in states:
-            status, message = "running", "正在逐个处理账号，未处理过的账号优先。"
+        push_states = {record.get("relay_push", {}).get("status") for record in records}
+        pushing = any(record["id"] in scheduled and record.get("relay_push", {}).get("status") in {"queued", "running"}
+                      for record in records)
+        queued = any(record["id"] in scheduled and record["status"] == "queued" for record in records)
+        if batch.get("closed_at") is not None:
+            status, message = "completed", "已结束本批次，任务进度和已保存的结果可在历史记录查看。"
+        elif "running" in states or (not paused and (pushing or queued)):
+            status, message = "running", "正在处理账号，未处理过的账号优先。"
+            if pushing:
+                message = "正在更换 2FA 并推送已验证账号，进度逐条保存。"
+        elif push_states & PENDING_PUSH or states & {"queued", "interrupted"}:
+            status, message = "interrupted", "批次有未完成任务，可继续处理。"
         elif "waiting_confirmation" in states:
             status, message = "waiting_confirmation", "新账号已处理完；请确认是否再次修改有历史记录的账号。"
         else:
@@ -175,12 +195,22 @@ class BatchManager:
                                         "input_line": input_line, "result_line": line, "confirmed_at": None})
                         known_ids.add(record_id)
                         known_results.add(line)
+            push_record_ids = {record_id for batch in candidate["batches"] if batch.get("auto_push_relay")
+                               for record_id in batch["record_ids"]}
             for record in records:
                 if record["status"] in {"running", "interrupted"} or (record["status"] == "error" and record.get("stage") == "verified"):
                     if not self._reconcile(record) and record["status"] != "error":
                         record.update(status="interrupted", message="上次任务被中断，请继续同一任务以检查恢复状态。")
+                if record["id"] in push_record_ids and record["status"] == "success" and not record.get("relay_push"):
+                    record["relay_push"] = {"status": "queued", "message": "已找回新密钥，等待继续推送。"}
+                push = record.get("relay_push", {})
+                if push.get("status") in {"running", "interrupted"}:
+                    uncertain = push.get("write_started") is True
+                    push.update(status="unknown" if uncertain else "queued",
+                                message="工具曾中断，推送结果待核对。请到中转站按邮箱查看。" if uncertain
+                                else "已保存新密钥，重新连接中转站后可继续推送。")
             for batch in candidate["batches"]:
-                if batch["status"] != "completed":
+                if batch["status"] != "completed" or batch.get("auto_push_relay"):
                     self._refresh_batch(candidate, batch, paused=True)
             if candidate != before:
                 def replace(data):
@@ -189,11 +219,28 @@ class BatchManager:
                 store.mutate(replace)
             self._store = store
 
-    def _public_record(self, record: dict) -> dict:
+    @staticmethod
+    def _resumable(record: dict) -> bool:
+        push = record.get("relay_push", {})
+        return (record["status"] in RESUMABLE or (
+            record["status"] == "success" and push.get("status") in PENDING_PUSH and not push.get("write_started")
+        ))
+
+    def _checkpoint_compatible(self, record: dict, checkpoint: dict | None) -> bool:
+        if not checkpoint or checkpoint.get("operation_id") in {None, record["id"]}:
+            return True
+        previous_verified = checkpoint.get("stage") == "verified"
+        previous_precheck_error = checkpoint.get("stage") == "initialized" and checkpoint.get("attempt_status") == "error"
+        return (previous_verified or previous_precheck_error) and self._time(checkpoint.get("updated_at")) < record["created_at"]
+
+    def _public_record(self, record: dict, batch: dict | None = None) -> dict:
         keys = ("id", "batch_id", "email", "status", "stage", "message", "has_history",
-                "created_at", "started_at", "finished_at", "events")
+                "created_at", "started_at", "finished_at", "events", "resumed_at")
         public = {key: deepcopy(record.get(key)) for key in keys}
         public["has_result"] = record["status"] == "success" and bool(record.get("result_line"))
+        if record.get("relay_push"):
+            public["relay_push"] = {key: deepcopy(record["relay_push"][key])
+                                    for key in ("status", "message", "account_id") if key in record["relay_push"]}
         public["cleanup_pending"] = record.get("stage") == "sessions_pending" and record["status"] != "success"
         if public["cleanup_pending"]:
             public["has_result"] = self._pending_result(record) is not None
@@ -201,21 +248,37 @@ class BatchManager:
                 issue = local_tool.session_list_issue(record.get("diagnostic"))
                 if issue:
                     public["message"] = issue
-        if record["id"] == self._blocked_record:
+        if record["id"] in self._blocked_records and not self.is_active():
             public.update(status="interrupted", message=PERSISTENCE_ERROR, has_result=False)
+        public["can_resume"] = False
+        if batch is not None and (self._resumable(record) or record["id"] in self._blocked_records):
+            try:
+                public["can_resume"] = self._checkpoint_compatible(record, self._checkpoint(record["email"]))
+            except (OSError, PrivateStateError):
+                pass
+        public["resume_requires_relay"] = bool(batch and batch.get("auto_push_relay"))
         return public
 
     def _public_batch(self, data: dict, batch: dict) -> dict:
         by_id = {record["id"]: record for record in data["records"]}
-        items = [self._public_record(by_id[record_id]) for record_id in batch["record_ids"]]
+        items = [self._public_record(by_id[record_id], batch) for record_id in batch["record_ids"]]
         counts = {status: sum(item["status"] == status for item in items) for status in STATUSES}
         counts["total"] = len(items)
         public = {key: batch.get(key) for key in ("id", "status", "created_at", "finished_at", "message")}
-        public.update(items=items, counts=counts)
+        public.update(items=items, counts=counts, is_active=self.is_active(), closed=batch.get("closed_at") is not None)
+        public["task_concurrency"] = batch.get("task_concurrency", 1)
         public["logout_other_sessions"] = batch.get("logout_other_sessions") is True
+        public["auto_push_relay"] = batch.get("auto_push_relay") is True
         if self._blocked_batch == batch["id"]:
-            public.update(status="interrupted", message=PERSISTENCE_ERROR)
+            if self.is_active():
+                public.update(status="running", message="正在保存已开始的任务。历史记录保存失败，已暂停启动后续任务。")
+            else:
+                public.update(status="interrupted", message=PERSISTENCE_ERROR)
         return public
+
+    def is_active(self) -> bool:
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
 
     def snapshot(self) -> dict | None:
         with self._lock:
@@ -223,7 +286,10 @@ class BatchManager:
             batches = data["batches"]
             if not batches:
                 return None
-            active = next((batch for batch in reversed(batches) if batch["status"] != "completed"), batches[-1])
+            selected_id = data.get("current_batch_id")
+            active = next((batch for batch in batches if batch["id"] == selected_id), None)
+            if active is None:
+                active = next((batch for batch in reversed(batches) if batch["status"] != "completed"), batches[-1])
             return self._public_batch(data, active)
 
     def settings(self) -> dict:
@@ -235,9 +301,14 @@ class BatchManager:
         return self.settings()
 
     def submit(self, lines: str, *, use_system_proxy: bool, browser_login: bool,
-               skip_history_confirmation: bool, logout_other_sessions: bool = False) -> dict:
+               skip_history_confirmation: bool, logout_other_sessions: bool = False,
+               task_concurrency: int = 1, auto_push_relay: bool = False, relay_push: dict | None = None) -> dict:
+        if type(auto_push_relay) is not bool or (not auto_push_relay and relay_push is not None):
+            raise HTTPException(422, "请选择是否在更换成功后推送号池。")
         if type(logout_other_sessions) is not bool:
             raise HTTPException(422, "退出其他会话选项必须为开启或关闭。")
+        if type(task_concurrency) is not int or not 1 <= task_concurrency <= MAX_TASK_CONCURRENCY:
+            raise HTTPException(422, f"任务并发数须为 1 至 {MAX_TASK_CONCURRENCY} 的整数。")
         parsed = []
         seen: set[str] = set()
         for number, raw in enumerate(lines.splitlines(), 1):
@@ -255,12 +326,13 @@ class BatchManager:
             parsed.append((email, raw.strip()))
         if not 1 <= len(parsed) <= 500:
             raise HTTPException(422, "每次请输入 1 至 500 个账号，每行一个。")
+        target = self._prepare_push(relay_push) if auto_push_relay else None
         with self._lock:
             if self._closing:
                 raise HTTPException(503, "服务正在关闭，请稍后再试。")
             data = self.store.read()
-            if any(batch["status"] != "completed" for batch in data["batches"]):
-                raise HTTPException(409, "已有未完成批次，请先处理其待确认或中断记录。")
+            if self._blocked_batch:
+                raise HTTPException(409, PERSISTENCE_ERROR)
             if self._thread is not None and self._thread.is_alive():
                 raise HTTPException(409, "上一个批次正在结束，请稍后再提交。")
             known = {record["email"].casefold() for record in data["records"]}
@@ -278,30 +350,64 @@ class BatchManager:
             records.sort(key=lambda record: record["has_history"])
             batch = {"id": batch_id, "status": "running", "created_at": now, "finished_at": None,
                      "message": "批次已保存。", "record_ids": [record["id"] for record in records],
+                     "run_record_ids": [record["id"] for record in records if record["status"] == "queued"],
                      "use_system_proxy": use_system_proxy, "browser_login": browser_login,
-                     "logout_other_sessions": logout_other_sessions,
+                     "logout_other_sessions": logout_other_sessions, "task_concurrency": task_concurrency,
+                     "auto_push_relay": auto_push_relay,
                      "skip_history_confirmation": skip_history_confirmation}
+            if target is not None:
+                batch["relay_push_config"] = {key: deepcopy(target[key]) for key in ("site_key", "settings")}
             def insert(candidate):
                 candidate["records"].extend(records)
                 candidate["batches"].append(batch)
+                candidate["current_batch_id"] = batch_id
                 self._refresh_batch(candidate, batch)
             self.store.mutate(insert)
+            if target is not None:
+                self._push_targets[batch_id] = target
             self._start_worker(batch_id)
             return self.snapshot()
+
+    def _prepare_push(self, value, batch=None):
+        if self.relay_push is None:
+            raise HTTPException(409, "请重启本机工具后使用自动推送号池。")
+        allowed = ({"connection_id", "settings"}, {"connection_id"}) if batch is not None else ({"connection_id", "settings"},)
+        if not isinstance(value, dict) or set(value) not in allowed:
+            raise HTTPException(422, "请先在中转站上号中连接站点并设置入站选项。")
+        settings = batch["relay_push_config"]["settings"] if batch is not None else value["settings"]
+        target = self.relay_push.prepare(value["connection_id"], settings)
+        if batch is not None and target["site_key"] != batch["relay_push_config"]["site_key"]:
+            raise HTTPException(409, "请在中转站上号中连接本批次原先选择的站点，再继续任务。")
+        return target
+
+    def _bind_push(self, batch, value):
+        if not batch.get("auto_push_relay"):
+            if value is not None:
+                raise HTTPException(422, "本批次未开启自动推送。")
+            return
+        if value is not None:
+            target = self._prepare_push(value, batch)
+            if not self.is_active() or batch["id"] not in self._push_targets:
+                self._push_targets[batch["id"]] = target
+        elif batch["id"] not in self._push_targets:
+            raise HTTPException(409, "请先在中转站上号中重新连接原站点，再继续本批次。")
 
     def _start_worker(self, batch_id: str) -> None:
         if self._closing or (self._thread is not None and self._thread.is_alive()):
             return
         data = self.store.read()
         batch = self._batch(data, batch_id)
-        ids = set(batch["record_ids"])
-        if not any(record["id"] in ids and record["status"] == "queued" for record in data["records"]):
+        ids = set(batch.get("run_record_ids", batch["record_ids"]))
+        if not any(record["id"] in ids and (record["status"] == "queued"
+                   or record.get("relay_push", {}).get("status") == "queued") for record in data["records"]):
             return
         self._thread = threading.Thread(target=self._work, args=(batch_id,), name="local-twofa-batch", daemon=False)
+        self._worker_batch_id = batch_id
         try:
             self._thread.start()
         except Exception:
             self._thread = None
+            self._worker_batch_id = None
             self.store.mutate(lambda state: self._refresh_batch(state, self._batch(state, batch_id), paused=True))
             raise HTTPException(503, "后台任务未能启动，已保留批次，请稍后继续。") from None
 
@@ -320,40 +426,124 @@ class BatchManager:
             try:
                 self.store.mutate(update)
             except Exception:
-                self._blocked_record = record_id
+                self._blocked_records.add(record_id)
                 self._blocked_batch = batch_id
                 # The core has already saved its recovery checkpoint. Finish
                 # this account rather than interrupting a just-disabled factor.
 
     def _work(self, batch_id: str) -> None:
+        try:
+            with ExitStack() as stack:
+                batch = self._batch(self.store.read(), batch_id)
+                if batch.get("auto_push_relay"):
+                    try:
+                        stack.enter_context(self.relay_push.hold(self._push_targets[batch_id], batch_id))
+                    except RelayError:
+                        with self._lock:
+                            def connection_lost(data):
+                                current = self._batch(data, batch_id)
+                                self._refresh_batch(data, current, paused=True)
+                                current["message"] = "中转站连接已失效，请在中转站上号中重新连接原站点，再继续本批次。"
+                            self.store.mutate(connection_lost)
+                        return
+                if self.runner is local_tool.rotate_account:
+                    try:
+                        stack.enter_context(local_tool.rotation_batch())
+                    except PrivateStateError as exc:
+                        with self._lock:
+                            def pause(data):
+                                batch = self._batch(data, batch_id)
+                                self._refresh_batch(data, batch, paused=True)
+                                batch["message"] = self.public_message(local_tool.describe_error(exc), error=True)
+                            self.store.mutate(pause)
+                        return
+                asyncio.run(self._run_batch(batch))
+        except BaseException:
+            with self._lock:
+                self._blocked_batch = batch_id
+        finally:
+            with self._lock:
+                if self._thread is threading.current_thread():
+                    self._thread = None
+                    self._worker_batch_id = None
+                if not self._closing and not self._blocked_batch:
+                    try:
+                        batch = self._batch(self.store.read(), batch_id)
+                        # A confirmation may arrive during the previous worker's exit.
+                        if batch["status"] == "running":
+                            self._start_worker(batch_id)
+                        elif batch["status"] == "completed":
+                            self._push_targets.pop(batch_id, None)
+                    except Exception:
+                        self._blocked_batch = batch_id
+
+    async def _run_batch(self, batch: dict) -> None:
+        slots = min(batch.get("task_concurrency", 1), len(batch.get("run_record_ids", batch["record_ids"])))
+        await asyncio.gather(*(self._work_slot(batch) for _ in range(slots)))
+        with self._lock:
+            def settle(data):
+                latest = self._batch(data, batch["id"])
+                self._refresh_batch(data, latest, paused=self._closing or bool(self._blocked_batch))
+                return latest["status"]
+            status = self.store.mutate(settle)
+            if not self._blocked_records and status in {"waiting_confirmation", "completed"}:
+                self._blocked_batch = None
+
+    async def _work_slot(self, batch: dict) -> None:
+        batch_id = batch["id"]
+        scheduled = batch.get("run_record_ids", batch["record_ids"])
         record_id = None
         try:
             while True:
                 with self._lock:
-                    data = self.store.read()
-                    batch = self._batch(data, batch_id)
                     if self._closing or self._blocked_batch:
-                        self.store.mutate(lambda candidate: self._refresh_batch(candidate, self._batch(candidate, batch_id), paused=True))
                         return
+                    data = self.store.read()
                     by_id = {record["id"]: record for record in data["records"]}
-                    record = next((by_id[item] for item in batch["record_ids"] if by_id[item]["status"] == "queued"), None)
+                    record = next((by_id[item] for item in scheduled if by_id[item]["status"] == "queued"
+                                   or by_id[item].get("relay_push", {}).get("status") == "queued"), None)
                     if record is None:
-                        self.store.mutate(lambda candidate: self._refresh_batch(candidate, self._batch(candidate, batch_id)))
                         return
                     record_id = record["id"]
+                    push_only = record["status"] == "success"
+                    block_reason = None
+                    if record.get("resumed_at") is not None:
+                        # The command-line entry point shares the rotation lock.
+                        # Recheck now that it can no longer update this checkpoint.
+                        try:
+                            if not self._checkpoint_compatible(record, self._checkpoint(record["email"])):
+                                block_reason = RESUME_CONFLICT
+                        except (OSError, PrivateStateError):
+                            block_reason = "无法读取此账号的恢复记录，已保留本次进度，请检查本机恢复文件。"
+
                     def started(candidate):
                         item = self._record(candidate, record_id)
-                        item.update(status="running", started_at=item.get("started_at") or time.time(),
-                                    finished_at=None, message="正在处理账号。")
+                        if block_reason:
+                            if push_only:
+                                item["relay_push"].update(status="failed", message=block_reason)
+                            else:
+                                item.update(status="error", message=block_reason, finished_at=time.time(), diagnostic={})
+                        elif push_only:
+                            item["relay_push"].update(status="running", message="正在准备推送号池。")
+                        else:
+                            item.update(status="running", started_at=item.get("started_at") or time.time(),
+                                        finished_at=None, message="正在处理账号。")
                         self._refresh_batch(candidate, self._batch(candidate, batch_id))
                     self.store.mutate(started)
+                if block_reason:
+                    record_id = None
+                    continue
+                if push_only:
+                    await self._push_result(batch, record_id, record["result_line"])
+                    record_id = None
+                    continue
                 try:
-                    result = asyncio.run(self.runner(
+                    result = await self.runner(
                         record["input_line"], event=lambda value: self._event(batch_id, record_id, value),
                         use_system_proxy=batch["use_system_proxy"], browser_login=batch["browser_login"],
                         allow_repeat=True, operation_id=record_id,
                         logout_other_sessions=batch.get("logout_other_sessions") is True,
-                    ))
+                    )
                     success = result.get("ok") is True and result.get("stage") == "verified"
                     if batch.get("logout_other_sessions") or result.get("sessions_cleanup_required"):
                         success = success and local_tool.session_cleanup_confirmed(result.get("sessions_cleanup"))
@@ -390,41 +580,51 @@ class BatchManager:
                     except Exception:
                         pass
                 with self._lock:
-                    unfinished = not success and stage in {"change_started", "old_disabled", "enrolled", "activated", "sessions_pending"}
-                    pause_after_current = bool(self._blocked_batch) or unfinished
                     def finished(candidate):
                         item = self._record(candidate, record_id)
+                        last_stage = stage or item.get("stage")
+                        unfinished = not success and last_stage in {"change_started", "old_disabled", "enrolled", "activated", "sessions_pending"}
                         item.update(status="success" if success else "interrupted" if unfinished else "error", message=message,
                                     finished_at=None if unfinished else time.time(), result_line=result_line,
                                     diagnostic={} if success else diagnostic)
-                        if stage:
-                            item["stage"] = stage
-                        self._refresh_batch(candidate, self._batch(candidate, batch_id), paused=pause_after_current)
+                        if last_stage:
+                            item["stage"] = last_stage
+                        if success and batch.get("auto_push_relay"):
+                            item["relay_push"] = {"status": "running", "message": "2FA 已验证，正在准备推送号池。"}
+                        self._refresh_batch(candidate, self._batch(candidate, batch_id), paused=bool(self._blocked_batch))
                     self.store.mutate(finished)
-                    if pause_after_current:
-                        self._blocked_record = None
-                        self._blocked_batch = None
-                        return
+                    self._blocked_records.discard(record_id)
+                if success and batch.get("auto_push_relay"):
+                    await self._push_result(batch, record_id, result_line)
+                record_id = None
         except BaseException:
             with self._lock:
-                self._blocked_record = record_id
+                if record_id is not None:
+                    # A push persistence failure must leave the saved new key readable.
+                    if self._record(self.store.read(), record_id)["status"] != "success":
+                        self._blocked_records.add(record_id)
                 self._blocked_batch = batch_id
-        finally:
-            with self._lock:
-                if self._thread is threading.current_thread():
-                    self._thread = None
-                if not self._closing and not self._blocked_batch:
-                    try:
-                        data = self.store.read()
-                        batch = self._batch(data, batch_id)
-                        # A confirmation can arrive just as the previous worker
-                        # exits. Pick up that queue without launching two workers.
-                        if batch["status"] == "running":
-                            self._start_worker(batch_id)
-                    except Exception:
-                        self._blocked_batch = batch_id
 
-    def decide(self, batch_id: str, record_ids: list[str], *, confirm: bool) -> dict:
+    async def _push_result(self, batch, record_id, line):
+        def progress(changes):
+            with self._lock:
+                def update(data):
+                    item = self._record(data, record_id)
+                    item.setdefault("relay_push", {}).update(deepcopy(changes))
+                    self._refresh_batch(data, self._batch(data, batch["id"]),
+                                        paused=self._closing or bool(self._blocked_batch))
+                self.store.mutate(update, skip_unchanged=True)
+
+        if self._closing or self._blocked_batch:
+            progress({"status": "interrupted", "message": "2FA 已保存，推送已暂停。重新连接原站点后，可继续本批次。"})
+            return
+        progress({"status": "running", "message": "2FA 已验证，正在推送号池。"})
+        result = await self.relay_push.run(line, self._push_targets[batch["id"]],
+            task_concurrency=batch.get("task_concurrency", 1), progress=progress,
+            stopped=lambda: self._closing or bool(self._blocked_batch))
+        progress(result)
+
+    def decide(self, batch_id: str, record_ids: list[str], *, confirm: bool, relay_push=None) -> dict:
         if not record_ids or len(record_ids) > 500 or len(set(record_ids)) != len(record_ids):
             raise HTTPException(422, "请选择至少一条不重复的待确认记录。")
         with self._lock:
@@ -432,6 +632,10 @@ class BatchManager:
                 raise HTTPException(503, "服务正在关闭，请稍后再试。")
             if self._blocked_batch:
                 raise HTTPException(409, PERSISTENCE_ERROR)
+            if self.is_active() and self._worker_batch_id != batch_id:
+                raise HTTPException(409, "另一个批次仍在运行，请等当前任务结束后再处理本批次。")
+            if confirm:
+                self._bind_push(self._batch(self.store.read(), batch_id), relay_push)
             def update(data):
                 batch = self._batch(data, batch_id)
                 batch_records = [self._record(data, item) for item in batch["record_ids"]]
@@ -439,43 +643,135 @@ class BatchManager:
                     raise HTTPException(409, "请先等待没有历史记录的账号处理结束，再确认历史账号。")
                 if any(item not in batch["record_ids"] for item in record_ids):
                     raise HTTPException(422, "选择的记录不属于当前批次。")
+                newly_confirmed = []
                 for record_id in record_ids:
                     record = self._record(data, record_id)
                     if record["status"] == "waiting_confirmation":
+                        if confirm and not self._checkpoint_compatible(record, self._checkpoint(record["email"])):
+                            raise HTTPException(409, RESUME_CONFLICT)
                         record.update(status="queued" if confirm else "skipped",
                                       message="已确认再次更换，等待处理。" if confirm else "用户跳过本次修改。",
                                       confirmed_at=time.time() if confirm else None,
                                       finished_at=None if confirm else time.time())
+                        if confirm:
+                            newly_confirmed.append(record_id)
                     elif (confirm and record.get("confirmed_at")) or (not confirm and record["status"] == "skipped"):
                         continue
                     else:
                         raise HTTPException(409, "部分记录已经不处于待确认状态，请刷新列表。")
+                if newly_confirmed:
+                    scheduled = batch.get("run_record_ids", batch["record_ids"]) if self.is_active() else []
+                    batch["run_record_ids"] = list(dict.fromkeys([*scheduled, *newly_confirmed]))
+                    batch.pop("closed_at", None)
+                data["current_batch_id"] = batch_id
                 self._refresh_batch(data, batch)
             self.store.mutate(update)
             if confirm:
                 self._start_worker(batch_id)
             return self._public_batch(self.store.read(), self._batch(self.store.read(), batch_id))
 
-    def resume(self, batch_id: str) -> dict:
+    def resume(self, batch_id: str, *, record_ids: list[str] | None = None, relay_push=None) -> dict:
         with self._lock:
-            if self._closing or (self._thread is not None and self._thread.is_alive()):
+            if self._closing or self.is_active():
                 raise HTTPException(409, "当前仍有任务正在处理，请等待它结束。")
+            if self._blocked_batch and self._blocked_batch != batch_id:
+                raise HTTPException(409, PERSISTENCE_ERROR)
+            data = self.store.read()
+            batch = self._batch(data, batch_id)
+            records = {record_id: self._record(data, record_id) for record_id in batch["record_ids"]}
+            if record_ids is None:
+                # Older clients leave confirmation to its own action.
+                selected = [record_id for record_id, record in records.items()
+                            if record["status"] in {"queued", "running", "interrupted"}
+                            or record.get("relay_push", {}).get("status") in PENDING_PUSH]
+            else:
+                if (not isinstance(record_ids, list) or not 1 <= len(record_ids) <= 500
+                        or not all(isinstance(value, str) and 1 <= len(value) <= 128 for value in record_ids)
+                        or len(set(record_ids)) != len(record_ids) or any(value not in records for value in record_ids)):
+                    raise HTTPException(422, "请选择本批次中至少一条不重复的未完成记录。")
+                requested = set(record_ids)
+                selected = [record_id for record_id in records if record_id in requested]
+                if any(not self._resumable(records[record_id]) and record_id not in self._blocked_records
+                       for record_id in selected):
+                    raise HTTPException(409, "部分所选任务已结束或不可继续，请刷新列表。")
+            if not selected:
+                raise HTTPException(409, "本批次没有可继续的任务。")
+            checkpoints = {record_id: self._checkpoint(records[record_id]["email"]) for record_id in selected}
+            if any(not self._checkpoint_compatible(records[record_id], checkpoints[record_id]) for record_id in selected):
+                raise HTTPException(409, RESUME_CONFLICT)
+            self._bind_push(batch, relay_push)
+
             def update(data):
                 batch = self._batch(data, batch_id)
-                if batch["status"] == "completed":
-                    raise HTTPException(409, "这个批次已经结束。")
-                if any(other["id"] != batch_id and other["status"] != "completed" for other in data["batches"]):
-                    raise HTTPException(409, "请先处理当前未完成的批次。")
-                for record_id in batch["record_ids"]:
+                batch["run_record_ids"] = selected
+                batch.pop("closed_at", None)
+                data["current_batch_id"] = batch_id
+                self._recover_unsaved_batch(data, batch, except_ids=set(selected))
+                now = time.time()
+                for record_id in selected:
                     record = self._record(data, record_id)
-                    if record["status"] in {"running", "interrupted"}:
-                        if not self._reconcile(record):
-                            record.update(status="queued", message="等待继续原任务。", finished_at=None)
+                    record["resumed_at"] = now
+                    if record["status"] != "success" and not self._reconcile(record, checkpoints[record_id]):
+                        record.update(status="queued", message="等待继续原任务。", finished_at=None,
+                                      confirmed_at=record.get("confirmed_at") or now)
+                        continue
+                    push = record.get("relay_push")
+                    if not push and batch.get("auto_push_relay"):
+                        record["relay_push"] = {"status": "queued", "message": "已找回新密钥，等待推送号池。"}
+                    elif push and push.get("status") in PENDING_PUSH:
+                        self._pause_push(push, queue=True)
                 self._refresh_batch(data, batch)
+
             self.store.mutate(update)
-            self._blocked_record = None
+            self._blocked_records.clear()
             self._blocked_batch = None
             self._start_worker(batch_id)
+            data = self.store.read()
+            return self._public_batch(data, self._batch(data, batch_id))
+
+    @staticmethod
+    def _pause_push(push: dict, *, queue: bool = False) -> None:
+        if push.get("write_started"):
+            push.update(status="unknown", message="上次推送结果待核对，请先到中转站按邮箱查看。")
+        else:
+            push.update(status="queued" if queue else "interrupted", message="新密钥已保存，等待继续推送号池。")
+
+    def _recover_unsaved_batch(self, data: dict, batch: dict, *, except_ids: set[str]) -> None:
+        # The worker may have done work before the last history write failed.
+        if self._blocked_batch != batch["id"]:
+            return
+        for record_id in batch["record_ids"]:
+            if record_id in except_ids:
+                continue
+            record = self._record(data, record_id)
+            if record["status"] == "running" or record_id in self._blocked_records:
+                if self._reconcile(record):
+                    if batch.get("auto_push_relay") and not record.get("relay_push"):
+                        record["relay_push"] = {"status": "interrupted", "message": "已找回新密钥，可继续推送号池。"}
+                else:
+                    record.update(status="interrupted", message="本次进度已保存，可继续原任务。")
+            push = record.get("relay_push")
+            if push and push.get("status") == "running":
+                self._pause_push(push)
+
+    def finish_batch(self, batch_id: str) -> dict:
+        with self._lock:
+            if self._closing or self.is_active():
+                raise HTTPException(409, "当前仍有任务正在处理，请等待它结束。")
+
+            def finish(data):
+                batch = self._batch(data, batch_id)
+                self._recover_unsaved_batch(data, batch, except_ids=set())
+                if batch.get("closed_at") is None:
+                    batch["closed_at"] = time.time()
+                batch["run_record_ids"] = []
+                self._refresh_batch(data, batch)
+
+            self.store.mutate(finish, skip_unchanged=True)
+            self._push_targets.pop(batch_id, None)
+            if self._blocked_batch == batch_id:
+                self._blocked_records.clear()
+                self._blocked_batch = None
             data = self.store.read()
             return self._public_batch(data, self._batch(data, batch_id))
 
@@ -531,7 +827,7 @@ class BatchManager:
                         "message": (f"已导入 {counts['imported']} 个账号，更新 {counts['updated']} 个，"
                                     f"{counts['unchanged']} 个资料相同。")}
 
-            return self.store.mutate(update)
+            return self.store.mutate(update, skip_unchanged=True)
 
     def _relay_entries(self, data: dict | None = None, *, email_keys: set[str] | None = None) -> list[dict]:
         """Select current credentials; never fall back across an unfinished rotation."""
@@ -650,7 +946,7 @@ class BatchManager:
         return sorted(entries, key=lambda entry: entry["finished_at"], reverse=True)
 
     def relay_history(self) -> dict:
-        """Return selectable IDs only; login credentials never enter the browser."""
+        """Return selectable account metadata without login credentials."""
         with self._lock:
             return {"records": [self._public_relay_entry(row) for row in self._relay_entries()]}
 
@@ -669,13 +965,20 @@ class BatchManager:
                     return email, {"password": password, "secret": secret}
         raise HTTPException(409, "所选账号资料已过期或有未完成的 2FA 修改，请核对后重新选择。")
 
+    def relay_account_result(self, record_id: str) -> dict[str, str]:
+        email, login = self.relay_login(record_id)
+        line = "----".join((email, login["password"], login["secret"]))
+        return {"email": email, **login, "line": line}
+
     def history(self, *, q: str = "", status: str = "", offset: int = 0, limit: int = 30) -> dict:
         data = self.store.read()
+        batches = {batch["id"]: batch for batch in data["batches"]}
         query = q.casefold().strip()
         records = [record for record in data["records"]
                    if (not query or query in record["email"].casefold()) and (not status or record["status"] == status)]
         records.sort(key=lambda record: record["created_at"], reverse=True)
-        return {"records": [self._public_record(record) for record in records[offset:offset + limit]], "total": len(records)}
+        return {"records": [self._public_record(record, batches.get(record.get("batch_id")))
+                            for record in records[offset:offset + limit]], "total": len(records)}
 
     def history_result(self, record_id: str) -> dict:
         record = self._record(self.store.read(), record_id)

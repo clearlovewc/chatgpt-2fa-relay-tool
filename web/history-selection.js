@@ -1,10 +1,17 @@
 (() => {
   'use strict';
 
-  window.createResultSelection = ({root, all, count, read, clear, enabled, onRead}) => {
+  const hasResult = row => row.has_result === true;
+  window.createResultSelection = ({
+    root, all, count, read, clear, enabled, onRead, eligible = hasResult,
+    label = row => `选择 ${row.email || '此账号'} 的结果`,
+    title = row => hasResult(row) ? '读取这条已保存结果' : '暂无已验证结果，可单独查看任务资料',
+    onSelectionChange = () => {},
+  }) => {
     const selected = new Map();
     let rows = [];
-    const eligible = row => row.has_result === true;
+    const selectedItems = () => [...selected.values()];
+    const selectedResults = () => selectedItems().filter(hasResult);
     const select = (row, checked) => {
       if (checked && eligible(row)) selected.set(row.id, row);
       else selected.delete(row.id);
@@ -19,7 +26,7 @@
       const available = rows.filter(eligible);
       mark(all, available.map(row => row.id));
       count.textContent = `已选 ${selected.size} 条`;
-      read.disabled = !enabled() || !selected.size;
+      read.disabled = !enabled() || !selectedResults().length;
       clear.disabled = !enabled() || !selected.size;
       for (const input of root.querySelectorAll('input[data-result-select]')) {
         input.checked = selected.has(input.value);
@@ -27,14 +34,21 @@
       }
       for (const input of root.querySelectorAll('input[data-result-select-group]')) mark(input, input.resultIds);
     }
+    function selectionChanged() {
+      controls();
+      onSelectionChange();
+    }
     all.addEventListener('change', () => {
       if (enabled()) for (const row of rows) select(row, all.checked);
-      controls();
+      selectionChanged();
     });
-    clear.addEventListener('click', () => { if (enabled()) selected.clear(); controls(); });
-    read.addEventListener('click', () => { if (enabled() && selected.size) onRead([...selected.values()]); });
+    clear.addEventListener('click', () => { if (enabled()) selected.clear(); selectionChanged(); });
+    read.addEventListener('click', () => {
+      const results = selectedResults();
+      if (enabled() && results.length) onRead(results);
+    });
     return {
-      controls,
+      controls, selectedItems,
       reset() { selected.clear(); controls(); },
       update(next, {replace = true} = {}) {
         rows = next;
@@ -53,11 +67,11 @@
         input.dataset.resultSelect = '';
         input.dataset.eligible = String(eligible(row));
         input.className = 'result-select';
-        input.setAttribute('aria-label', `选择 ${row.email || '此账号'} 的结果`);
-        input.title = eligible(row) ? '读取这条已保存结果' : '暂无已验证结果，可单独查看任务资料';
+        input.setAttribute('aria-label', label(row));
+        input.title = title(row);
         input.checked = selected.has(row.id);
         input.disabled = !enabled() || !eligible(row);
-        input.addEventListener('change', () => { if (enabled()) select(row, input.checked); controls(); });
+        input.addEventListener('change', () => { if (enabled()) select(row, input.checked); selectionChanged(); });
         return input;
       },
       groupCheckbox(id, items) {
@@ -71,7 +85,7 @@
         mark(input, input.resultIds);
         input.addEventListener('change', () => {
           if (enabled()) for (const row of items) select(row, input.checked);
-          controls();
+          selectionChanged();
         });
         return input;
       },

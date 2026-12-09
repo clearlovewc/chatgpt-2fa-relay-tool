@@ -103,6 +103,7 @@ def run_browser(fixture, preview_path):
         expect(candidates.filter(has_text='team-1')).to_have_count(1)
         candidates.filter(has_text='team-3').get_by_role('checkbox').check()
         expect(page.locator('#reauthSelected')).to_have_text('已选 1 个账号')
+        page.locator('#reauthTaskConcurrency').fill('4')
         if preview_path:
             page.locator('#relayReauth').screenshot(path=preview_path)
         page.locator('#reauthSubmit').click()
@@ -137,6 +138,7 @@ def run_browser(fixture, preview_path):
         assert candidate_requests == [1, 2, 1, 2, 1, 2], candidate_requests
         assert fixture.relay.writes == [3], fixture.relay.writes
         assert len(submissions) == 1 and submissions[0]['items'] == [{'account_id': 3, 'record_id': 'offline-record-0'}], submissions
+        assert submissions[0]['task_concurrency'] == 4
         assert not errors, errors
         browser.close()
 
@@ -203,6 +205,7 @@ def run_import_browser(fixture, site_id, preview_path):
         expect(notice).to_contain_text('新增 2 个')
         expect(entry).to_have_value('')
         assert len(requests) == 1
+        assert 'task_concurrency' not in requests[0]
         assert fixture.login_count == 0 and fixture.relay.writes == []
         page.locator('#reauthImportedList summary').click()
         expect(page.locator('#reauthImportedRows tr')).to_have_count(2)
@@ -241,17 +244,19 @@ def run_import_browser(fixture, site_id, preview_path):
         entry.fill('----'.join(('first@example.test', new_password, new_secret)))
         page.locator('#watchSite').select_option(site_id)
         page.locator('#watchInterval').fill('7')
+        page.locator('#watchTaskConcurrency').fill('3')
         start.click()
         expect(notice).to_contain_text('更新 1 个')
         expect(notice).to_contain_text('已启动检测')
         expect(page.locator('#reauthResultRows tr')).to_have_count(3)
         expect(page.locator('#reauthResultRows')).to_contain_text('已恢复并启用调用', timeout=12000)
         fixture.terminal()
-        assert fixture.relay.writes == [1, 2, 3]
+        assert sorted(fixture.relay.writes) == [1, 2, 3]
         assert all(account['schedulable'] for account in fixture.relay.accounts.values())
         watch = fixture.client.get('/api/relay/watch').json()['watch']
         assert watch['enabled'] and watch['interval_minutes'] == 7 and watch['site_id'] == site_id
         assert requests[-1]['start_detection'] is True and requests[-1]['interval_minutes'] == 7
+        assert requests[-1]['task_concurrency'] == 3 and watch['task_concurrency'] == 3
         expect(page.locator('#watchEnabled')).to_be_checked()
         expect(entry).to_have_value('')
         fixture.post('watch-configure', {'enabled': False, 'site_id': site_id, 'interval_minutes': 7})

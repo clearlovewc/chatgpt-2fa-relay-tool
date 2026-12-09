@@ -1,8 +1,11 @@
 """Exercise scheduled recovery through the web API with isolated, synthetic accounts."""
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
+from threading import Barrier, Event
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import check_relay_reauth_flow as flow
 from private_state import load_private_state
@@ -27,8 +30,9 @@ class WatchFlowChecks(unittest.TestCase):
     def post(self, action, data):
         return self.fixture.post(action, data)
 
-    def configure(self, enabled=True):
-        return self.post('watch-configure', {'enabled': enabled, 'site_id': self.site_id, 'interval_minutes': 5})
+    def configure(self, enabled=True, **options):
+        return self.post('watch-configure', {'enabled': enabled, 'site_id': self.site_id, 'interval_minutes': 5,
+                                             **options})
 
     def snapshot(self):
         response = self.client.get('/api/relay/watch')
@@ -50,6 +54,130 @@ class WatchFlowChecks(unittest.TestCase):
 
     def import_accounts(self, lines, **options):
         return self.post('import-accounts', {'lines': lines, **options})
+
+    def start_login(self, email, password=flow.PASSWORD, secret=flow.SECRET, **options):
+        return self.post('start', {
+            'connection_id': self.fixture.cid, 'email': email,
+            'settings': {'group_ids': [1], 'workspace_policy': 'business'},
+            'login': {'password': password, 'secret': secret}, **options,
+        })
+
+    def test_direct_start_saves_before_authorize_and_watch_resolves_latest(self):
+        email = 'start-only@example.test'
+        relay = self.fixture.relay
+        relay.accounts = {1: {**relay.accounts[1], 'email': email}}
+        history_path = self.fixture.root / 'history.dpapi'
+        line = '----'.join((email, flow.PASSWORD, flow.SECRET))
+        records_at_authorize = []
+        authorize = relay.authorize
+
+        def snapshot_at_authorize(**options):
+            saved = load_private_state(history_path)['relay_imported_accounts']
+            records_at_authorize.append(saved.get(email))
+            return authorize(**options)
+
+        with patch.object(relay, 'authorize', side_effect=snapshot_at_authorize), \
+                patch.object(self.fixture.desk, '_login_runner', new_callable=AsyncMock):
+            initial = self.start_login(email)  # The older page only sent /start.
+            self.assertEqual(initial.status_code, 200)
+            self.assertTrue(self.fixture.desk.wait_for_login_exit(initial.json()['flow_id']))
+            first, = records_at_authorize
+            self.assertIsNotNone(first, 'Complete account data must be on disk before authorize')
+            self.assertEqual(first['_line'], line)
+            self.fixture.assert_redacted(initial.json())
+
+            repeat = self.start_login(email)
+            self.assertEqual(repeat.status_code, 200)
+            self.assertTrue(self.fixture.desk.wait_for_login_exit(repeat.json()['flow_id']))
+            self.assertEqual(records_at_authorize[-1], first)
+
+            updated = ('offline-fresh#p$word----literal!', flow.SECRET[::-1])
+            changed = self.start_login(email, *updated, task_concurrency=3)
+            self.assertEqual(changed.status_code, 200)
+            self.assertTrue(self.fixture.desk.wait_for_login_exit(changed.json()['flow_id']))
+            latest = records_at_authorize[-1]
+            self.assertNotEqual(latest['id'], first['id'])
+            self.assertEqual(latest['_line'], '----'.join((email, *updated)))
+
+        history = self.client.get('/api/relay/reauth-history').json()['records']
+        record, = [row for row in history if row['email'] == email]
+        self.assertEqual(record['id'], latest['id'])
+        candidates = self.post('reauth-candidates', {
+            'connection_id': self.fixture.cid, 'page': 1, 'email': email,
+        })
+        self.assertEqual(candidates.status_code, 200)
+        candidate, = candidates.json()['items']
+        self.assertTrue(candidate['eligible'])
+        self.assertEqual(candidate['history'], record)
+        self.fixture.assert_redacted(candidate)
+
+        self.fixture.expected_login[email] = updated
+        self.assertEqual(self.configure().status_code, 200)
+        batch = self.wait_for(self.completed_batch)
+        self.assertEqual(batch['source'], 'watch')
+        item, = batch['items']
+        self.assertEqual((item['email'], item['record_id'], item['status']), (email, latest['id'], 'success'))
+        self.assertEqual(self.fixture.login_count, 1)
+        self.assertEqual(relay.writes, [1])
+        saved = load_private_state(history_path)['relay_imported_accounts']
+        self.assertEqual(saved, {email: latest})
+        self.assertEqual(self.configure(False).status_code, 200)
+
+    def test_direct_start_disk_failure_prevents_authorize_and_flow_reservation(self):
+        email = 'unsaved-start@example.test'
+        history_path = self.fixture.root / 'history.dpapi'
+        before = load_private_state(history_path)
+        with patch('history_store.save_private_state', side_effect=OSError('offline disk failure')):
+            response = self.start_login(email, task_concurrency=3)
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()['outcome'], 'save_failed')
+        self.fixture.assert_redacted(response.json())
+        self.assertEqual(self.fixture.relay.authorizations, [])
+        self.assertEqual(self.fixture.login_count, 0)
+        self.assertFalse(self.fixture.desk.has_active_login())
+        self.assertEqual(self.fixture.desk._flows, {})
+        self.assertEqual(load_private_state(history_path), before)
+
+    def test_direct_starts_keep_three_slots_and_save_each_account(self):
+        emails = [f'parallel-start-{number}@example.test' for number in range(3)]
+        overlap = Barrier(len(emails))
+        release = Event()
+
+        def authorize(**_):
+            state = f'offline-parallel-{overlap.wait(timeout=5)}'
+            return {'session_id': state, 'auth_url': f'https://auth.openai.com/oauth/authorize?state={state}'}
+
+        async def hold_login(*_, **__):
+            await asyncio.to_thread(release.wait, 10)
+
+        def start(email):
+            return self.start_login(email, task_concurrency=3)
+
+        with patch.object(self.fixture.relay, 'authorize', side_effect=authorize), \
+                patch.object(self.fixture.desk, '_login_runner', new=hold_login):
+            try:
+                with ThreadPoolExecutor(max_workers=3) as executor:
+                    responses = list(executor.map(start, emails))
+                self.assertEqual([response.status_code for response in responses], [200, 200, 200])
+                self.assertEqual(len({response.json()['flow_id'] for response in responses}), 3)
+                self.assertEqual(start('parallel-overflow@example.test').status_code, 429)
+                saved = load_private_state(self.fixture.root / 'history.dpapi')['relay_imported_accounts']
+                self.assertEqual(set(saved), set(emails))
+                for email in emails:
+                    self.assertEqual(saved[email]['_line'], '----'.join((email, flow.PASSWORD, flow.SECRET)))
+            finally:
+                release.set()
+
+    def test_legacy_oauth_start_with_email_only_still_works(self):
+        email = 'manual-oauth@example.test'
+        response = self.post('start', {'connection_id': self.fixture.cid, 'email': email,
+                                       'group_id': 1, 'concurrency': 2, 'priority': 1})
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json()['automatic_login'])
+        saved = load_private_state(self.fixture.root / 'history.dpapi')['relay_imported_accounts']
+        self.assertNotIn(email, saved)
+        cancel = self.post('cancel', {'connection_id': self.fixture.cid, 'flow_id': response.json()['flow_id']})
+        self.assertEqual(cancel.status_code, 200)
 
     def test_save_updates_candidates_without_starting_detection(self):
         self.fixture.relay.accounts[2]['email'] = 'new@example.test'
@@ -155,7 +283,7 @@ class WatchFlowChecks(unittest.TestCase):
 
     def test_saved_site_automatic_recovery_and_persistence(self):
         boot = self.client.get('/api/bootstrap').json()
-        self.assertEqual(boot['relay_watch_version'], 1)
+        self.assertEqual(boot['relay_watch_version'], 2)
         before = self.snapshot()
         self.assertFalse(before['enabled'])
         self.assertEqual(before['interval_minutes'], 5)
@@ -175,17 +303,29 @@ class WatchFlowChecks(unittest.TestCase):
             self.assertNotIn(secret, json.dumps(saved))
         self.assertEqual(self.configure(False).status_code, 200)
 
-    def test_disable_stops_following_accounts_and_does_not_interrupt_current_write(self):
-        self.fixture.release_login.clear()
-        self.assertEqual(self.configure().status_code, 200)
-        self.assertTrue(self.fixture.entered_login.wait(5))
-        self.assertEqual(self.configure(False).status_code, 200)
-        self.fixture.release_login.set()
+    def test_disable_drains_three_running_logins_and_skips_queued_accounts(self):
+        self.fixture.prepare_blocked_parallel_selection()
+        for value in (0, 21, True):
+            with self.subTest(invalid_concurrency=value):
+                self.assertEqual(self.configure(task_concurrency=value).status_code, 422)
+        self.assertEqual(self.configure(task_concurrency=3).status_code, 200)
+        for account_id in (1, 2, 4):
+            self.assertTrue(self.fixture.login_started[account_id].wait(3), f'Workspace {account_id} did not start')
+        self.assertEqual(self.snapshot()['task_concurrency'], 3)
+        self.assertEqual(self.configure(False, task_concurrency=3).status_code, 200)
+        for account_id in (1, 2, 4):
+            self.fixture.login_release[account_id].set()
         batch = self.wait_for(self.completed_batch)
-        self.assertEqual(batch['counts']['success'], 1)
+        self.assertEqual(batch['task_concurrency'], 3)
+        self.assertEqual(batch['counts']['success'], 3)
         self.assertEqual(batch['counts']['skipped'], 2)
-        self.assertEqual(self.fixture.login_count, 1)
-        self.assertFalse(self.snapshot()['enabled'])
+        self.assertEqual(self.fixture.login_count, 3)
+        self.assertEqual(sorted(self.fixture.relay.writes), [1, 2, 4])
+        stopped = self.wait_for(lambda: value if not (value := self.snapshot())['active_batch_id'] else None)
+        self.assertFalse(stopped['enabled'])
+        self.assertFalse(self.fixture.desk.has_active_login())
+        saved = load_private_state(self.fixture.root / 'history.dpapi')['relay_watch']
+        self.assertEqual(saved['task_concurrency'], 3)
 
     def test_uncertain_result_stays_paused_until_explicit_retry(self):
         self.fixture.relay.failed_ids = {1}

@@ -1,6 +1,7 @@
 """Track short-lived relay connections and complete explicitly started browser authorizations."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
 import asyncio
@@ -9,6 +10,7 @@ import re
 import secrets
 import threading
 from time import monotonic
+from typing import Callable
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from relay_admin import Cloudflare1010Error, ExistingAccountReview, ReauthorizationNotApplied, RelayClient, RelayError, validate_workspace
@@ -21,6 +23,8 @@ from local_tool import RUNTIME, ToolError, parse_line
 
 _CONNECTION_TTL = 45 * 60
 _FLOW_TTL = 30 * 60
+_MAX_LOGIN_TASKS = 20
+_ACTIVE_FLOW_STATES = ('starting', 'pending', 'busy')
 _EMAIL = re.compile(r"[^@\s<>\\/]+@[^@\s<>\\/]+\.[^@\s<>\\/]+")
 _UNKNOWN = "创建请求已发出，中转站没有返回可确认的结果。请先在中转站账号列表核对该邮箱。"
 _EXPIRED = "本次授权已过期，请重新开始授权。"
@@ -31,6 +35,15 @@ class DeskError(RelayError):
         super().__init__(status, message)
         self.outcome = outcome
         self.account_id = account_id
+
+
+def validate_task_concurrency(value):
+    if type(value) is not int or not 1 <= value <= _MAX_LOGIN_TASKS:
+        raise DeskError(422, f'请填写 1 到 {_MAX_LOGIN_TASKS} 之间的任务并发数。')
+
+
+def _site_key(base_url):
+    return hashlib.sha256(canonical_site_url(base_url).encode('utf-8')).hexdigest()
 
 
 @dataclass(repr=False)
@@ -61,6 +74,7 @@ class Flow:
     purpose: str = 'create'
     target: dict | None = None
     write_started: bool = False
+    before_create: Callable[[], None] | None = None
 
 
 def _one(query: dict, key: str, *, required: bool = True) -> str:
@@ -128,8 +142,9 @@ class RelayDesk:
         self._receiver_gate = threading.Lock()
         self._create_gate = threading.Lock()
         self._login_runner = login_runner
-        self._login_threads: dict[str, threading.Thread] = {}
+        self._login_threads: dict[str, tuple[Flow, threading.Thread]] = {}
         self._reauth_owner: tuple[str, str] | None = None
+        self._batch_push_owners: dict[str, str] = {}
 
     def _clean(self):
         now = monotonic()
@@ -138,6 +153,7 @@ class RelayDesk:
                 flow.cancelled.set()
                 del self._flows[fid]
         protected = {f.connection_id for f in self._flows.values() if f.status in ('starting', 'busy')}
+        protected.update(self._batch_push_owners.values())
         if self._reauth_owner is not None:
             protected.add(self._reauth_owner[0])
         for cid, conn in tuple(self._connections.items()):
@@ -164,7 +180,13 @@ class RelayDesk:
         return self._site_store.list_sites()
 
     def delete_site(self, site_id):
-        return self._site_store.delete_site(site_id)
+        with self._lock:
+            if self._batch_push_owners:
+                active_sites = {self._connections[cid].site_key for cid in self._batch_push_owners.values()}
+                for site in self._site_store.list_sites()['sites']:
+                    if site['id'] == site_id and _site_key(site['base_url']) in active_sites:
+                        raise DeskError(409, '该站点正在接收更换后的账号，请等待批次结束。', 'busy')
+            return self._site_store.delete_site(site_id)
 
     def connect(self, base_url=None, admin_key=None, remember=False, site_id=None):
         if type(remember) is not bool:
@@ -188,8 +210,7 @@ class RelayDesk:
             elif site_id is not None:
                 self._site_store.mark_used(site_id, base_url, admin_key)
             cid = secrets.token_urlsafe(24)
-            site_key = hashlib.sha256(canonical_site_url(base_url).encode('utf-8')).hexdigest()
-            self._connections[cid] = Connection(client, catalog, monotonic() + _CONNECTION_TTL, site_key)
+            self._connections[cid] = Connection(client, catalog, monotonic() + _CONNECTION_TTL, _site_key(base_url))
             if self._worker is None:
                 self._worker = threading.Thread(target=self._reap, daemon=True, name='relay-session-expiry')
                 self._worker.start()
@@ -216,8 +237,7 @@ class RelayDesk:
             if len(self._connections) >= 16:
                 raise DeskError(429, '本机连接较多，自动检查将在稍后重试。')
             cid = secrets.token_urlsafe(24)
-            site_key = hashlib.sha256(canonical_site_url(base_url).encode('utf-8')).hexdigest()
-            self._connections[cid] = Connection(client, {}, monotonic() + _CONNECTION_TTL, site_key)
+            self._connections[cid] = Connection(client, {}, monotonic() + _CONNECTION_TTL, _site_key(base_url))
             if self._worker is None:
                 self._worker = threading.Thread(target=self._reap, daemon=True, name='relay-session-expiry')
                 self._worker.start()
@@ -241,6 +261,8 @@ class RelayDesk:
     def disconnect(self, connection_id):
         with self._lock:
             self._connection(connection_id)
+            if connection_id in self._batch_push_owners.values():
+                raise DeskError(409, '该站点正在接收更换后的账号，请等待批次结束后再断开。', 'busy')
             if self._reauth_owner and self._reauth_owner[0] == connection_id:
                 raise DeskError(409, '账号重授权任务仍在运行，请等待完成或停止后再断开。', 'busy')
             if any(f.connection_id == connection_id and f.status == 'busy' for f in self._flows.values()):
@@ -250,15 +272,21 @@ class RelayDesk:
 
     def has_active_login(self):
         with self._lock:
-            return self._reauth_owner is not None or any(
-                f.automatic_login and f.status in ('starting', 'pending', 'busy') for f in self._flows.values())
+            return self._reauth_owner is not None or bool(self._active_logins())
+
+    def _active_logins(self):
+        # Caller holds the state lock. A closed connection can still have a browser draining.
+        running = [flow for flow, _ in self._login_threads.values()]
+        running.extend(flow for fid, flow in self._flows.items()
+                       if flow.automatic_login and flow.status in _ACTIVE_FLOW_STATES and fid not in self._login_threads)
+        return running
 
     def reserve_reauthorization(self, connection_id, owner):
         with self._lock:
             self._ensure_open()
             self._connection(connection_id)
-            if self._reauth_owner is not None or any(
-                    f.status in ('starting', 'pending', 'busy') for f in self._flows.values()):
+            if self._reauth_owner is not None or self._login_threads or any(
+                    f.status in _ACTIVE_FLOW_STATES for f in self._flows.values()):
                 raise DeskError(409, '已有授权任务正在处理，请等待完成后再开始重授权。', 'busy')
             self._reauth_owner = (connection_id, owner)
 
@@ -276,20 +304,49 @@ class RelayDesk:
         with self._lock:
             return self._connection(connection_id).site_key
 
+    def prepare_batch_push(self, connection_id, settings):
+        with self._lock:
+            self._ensure_open()
+            conn = self._connection(connection_id)
+            settings = deepcopy(settings)
+            try:
+                normalize_settings(deepcopy(settings), conn.catalog)
+            except OptionsError as exc:
+                raise DeskError(422, str(exc)) from None
+            return {'connection_id': connection_id, 'site_key': conn.site_key, 'settings': settings}
+
+    def reserve_batch_push(self, connection_id, site_key, owner):
+        with self._lock:
+            self._ensure_open()
+            conn = self._connection(connection_id)
+            if conn.site_key != site_key or owner in self._batch_push_owners:
+                raise DeskError(409, '批次的推送站点已经变化，请重新连接后继续。', 'busy')
+            self._batch_push_owners[owner] = connection_id
+
+    def release_batch_push(self, owner):
+        with self._lock:
+            conn = self._connections.get(self._batch_push_owners.pop(owner, None))
+            if conn is not None:
+                conn.deadline = monotonic() + _CONNECTION_TTL
+
     def reauthorization_target(self, connection_id, account_id, email):
         with self._lock:
             client = self._connection(connection_id).client
         return client.reauthorization_target(account_id, email=email)
 
-    def start_reauthorization(self, connection_id, account_id, email, login, *, owner, on_target=None):
+    def start_reauthorization(self, connection_id, account_id, email, login, *, owner, on_target=None,
+                              task_concurrency=1, _admission=None):
+        validate_task_concurrency(task_concurrency)
         target = self.reauthorization_target(connection_id, account_id, email)
         if on_target is not None:
             on_target(target)
-        return self.start(connection_id, email, login=login,
-                          _reauth_target=target, _owner=owner)
+        return self.start(connection_id, email, login=login, task_concurrency=task_concurrency,
+                          _reauth_target=target, _owner=owner, _reauth_admission=_admission)
 
     def start(self, connection_id, email, group_id=None, concurrency=None, priority=None, *, settings=None, login=None,
-              _reauth_target=None, _owner=None):
+              task_concurrency=1, _admission=None, _save_login=None, _reauth_target=None, _owner=None,
+              _reauth_admission=None, _batch_push_admission=None, _before_create=None):
+        validate_task_concurrency(task_concurrency)
         if (not isinstance(email, str) or not 3 <= len(email.strip()) <= 254 or '----' in email
                 or not _EMAIL.fullmatch(email.strip()) or any(ord(c) < 33 for c in email.strip())):
             raise DeskError(422, '请提供一个有效的待入站邮箱。')
@@ -306,14 +363,23 @@ class RelayDesk:
                 pyotp.TOTP(secret)
             except (ToolError, ValueError):
                 raise DeskError(422, '三段账号格式无效，请核对密码和 Base32 格式的 2FA 密钥。') from None
-        with self._lock:
+        # Reserve the flow under both locks. Relay requests can run in parallel once admitted.
+        admit_task = _reauth_admission or _batch_push_admission
+        admit = admit_task or _admission or nullcontext
+        with admit(), self._lock:
+            self._ensure_open()
             conn = self._connection(connection_id)
             if self._reauth_owner is not None and self._reauth_owner != (connection_id, _owner):
                 raise DeskError(409, '账号重授权批次正在运行，请等待完成后再开始其他授权。', 'busy')
             if _reauth_target is not None and self._reauth_owner != (connection_id, _owner):
                 raise DeskError(409, '重授权任务已结束，请重新选择账号。')
-            if login is not None and any(f.automatic_login and f.status in ('starting', 'pending', 'busy') for f in self._flows.values()):
-                raise DeskError(409, '已有自动登录任务正在运行，请等待该账号处理完毕。', 'busy')
+            if login is not None:
+                running = self._active_logins()
+                if any(flow.email.casefold() == email.casefold() for flow in running):
+                    raise DeskError(409, '这个邮箱已有一项自动登录任务。', 'busy')
+                if (len(running) >= _MAX_LOGIN_TASKS
+                        or sum(flow.connection_id == connection_id for flow in running) >= task_concurrency):
+                    raise DeskError(429, '自动登录任务已达到并发上限，请等待一个账号处理完毕。', 'busy')
             if _reauth_target is not None:
                 settings = deepcopy(_reauth_target['settings'])
             elif settings is None:
@@ -332,20 +398,23 @@ class RelayDesk:
                     continue
                 if (_reauth_target is not None and existing.purpose == 'reauthorize'
                         and existing.account_id != _reauth_target['account_id']
-                        and existing.status not in ('starting', 'pending', 'busy')):
+                        and existing.status not in _ACTIVE_FLOW_STATES):
                     continue
                 if existing.status == 'success' and _reauth_target is None:
                     if not needs_workspace:
                         raise DeskError(409, '该账号已在本次连接中入站。', 'already_exists', existing.account_id)
                 if existing.status == 'unknown':
                     raise DeskError(409, existing.message, 'unknown', existing.account_id)
-                if existing.status in ('starting', 'pending', 'busy'):
+                if existing.status in _ACTIVE_FLOW_STATES:
                     raise DeskError(409, '这个邮箱已有一项待处理的授权。', 'busy')
             if len(self._flows) >= 1024:
                 raise DeskError(429, '本机待处理或刚完成的授权较多，请稍后再开始。')
+            if login is not None and _save_login is not None:
+                _save_login(email, password, secret)
             fid = secrets.token_urlsafe(24)
             flow = Flow(connection_id, email, settings, monotonic() + _FLOW_TTL)
             flow.automatic_login = login is not None
+            flow.before_create = _before_create
             if _reauth_target is not None:
                 flow.purpose = 'reauthorize'
                 flow.target = _reauth_target
@@ -366,26 +435,29 @@ class RelayDesk:
             original_url = authorization['auth_url']
             state = _one(parse_qs(urlsplit(original_url).query, keep_blank_values=True, max_num_fields=40), 'state')
             auth_url = _workspace_url(original_url, settings['expected_workspace_id'], email=email)
-            with self._receiver_gate:
+            # The batch may cancel while the authorization URL request is in flight.
+            launch = admit_task or nullcontext
+            with launch(), self._receiver_gate:
                 with self._lock:
+                    self._ensure_open()
                     self._flow(connection_id, fid)
                     if any(f is not flow and f.state == state for f in self._flows.values()):
                         raise DeskError(502, '中转站返回了重复的授权，请重新开始。')
                     flow.state, flow.session_id = state, authorization['session_id']
                     flow.status = 'pending'
                     flow.deadline = monotonic() + _FLOW_TTL
-                    auto = True if flow.automatic_login else self._receiver.start()
-            if flow.automatic_login:
-                thread = threading.Thread(target=self._run_login, args=(fid, flow, auth_url, password, secret),
-                                          name='relay-browser-login', daemon=True)
-                with self._lock:
-                    self._login_threads[fid] = thread
-                try:
-                    thread.start()
-                except Exception:
-                    with self._lock:
-                        self._login_threads.pop(fid, None)
-                    raise DeskError(503, '本机未能启动登录任务，请重新开始。') from None
+                    if flow.automatic_login:
+                        thread = threading.Thread(target=self._run_login, args=(fid, flow, auth_url, password, secret),
+                                                  name='relay-browser-login', daemon=True)
+                        self._login_threads[fid] = (flow, thread)
+                        try:
+                            thread.start()
+                        except Exception:
+                            self._login_threads.pop(fid, None)
+                            raise DeskError(503, '本机未能启动登录任务，请重新开始。') from None
+                        auto = True
+                    else:
+                        auto = self._receiver.start()
             return {'flow_id': fid, 'auth_url': auth_url, 'auto_callback': auto, 'automatic_login': flow.automatic_login}
         except Exception as exc:
             with self._lock:
@@ -401,6 +473,8 @@ class RelayDesk:
                     flow.login_stage, flow.login_message = stage, message
 
         try:
+            if flow.cancelled.is_set():
+                return
             asyncio.run(self._login_runner(auth_url, flow.email, password, secret,
                 expected_workspace_id=flow.settings['expected_workspace_id'],
                 business_only=flow.settings['workspace_policy'] == 'business',
@@ -429,11 +503,16 @@ class RelayDesk:
 
     def status(self, connection_id, flow_id):
         with self._lock:
-            return self._view(self._flow(connection_id, flow_id))
+            flow = self._flow(connection_id, flow_id)
+            result = self._view(flow)
+            if flow_id in self._login_threads and flow.status not in _ACTIVE_FLOW_STATES:
+                result.update(status='busy', message='正在关闭此账号的登录窗口。', workspace=None)
+            return result
 
     def wait_for_login_exit(self, flow_id, timeout=15):
         with self._lock:
-            thread = self._login_threads.get(flow_id)
+            running = self._login_threads.get(flow_id)
+        thread = running[1] if running is not None else None
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=timeout)
             return not thread.is_alive()
@@ -453,6 +532,7 @@ class RelayDesk:
     def _settle(self, flow, status, message, error_status=409):
         with self._lock:
             flow.status, flow.message, flow.error_status = status, message, error_status
+            flow.before_create = None
             flow.session_id = ''
             flow.state = ''
             if status in ('failed', 'success', 'unknown'):
@@ -539,10 +619,14 @@ class RelayDesk:
                         flow.account_id, flow.workspace = match
                         self._settle(flow, 'already_exists', duplicate_message)
                         return self._view(flow)
+                if flow.before_create is not None:
+                    # Persist the write intent without holding the desk state lock.
+                    flow.before_create()
                 with self._lock:
                     # Shutdown and permission to issue the write share this lock.
                     self._ensure_open()
                     creating = True
+                    flow.write_started = True
                 account_id = client.create_configured(flow.email, flow.settings, credentials)
                 with self._lock:
                     flow.account_id = account_id
@@ -602,7 +686,7 @@ class RelayDesk:
             self._stop.set()
             for flow in self._flows.values():
                 flow.cancelled.set()
-            threads = list(self._login_threads.values())
+            threads = [thread for _, thread in self._login_threads.values()]
         with self._receiver_gate:
             self._receiver.stop()
         # Drain writes already admitted before the stop flag was set.
@@ -610,8 +694,10 @@ class RelayDesk:
             self._connections.clear()
             self._flows.clear()
             self._reauth_owner = None
+            self._batch_push_owners.clear()
         if self._worker and self._worker is not threading.current_thread():
             self._worker.join(timeout=2)
+        deadline = monotonic() + 2
         for thread in threads:
             if thread is not threading.current_thread():
-                thread.join(timeout=2)
+                thread.join(timeout=max(0, deadline - monotonic()))

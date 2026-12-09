@@ -15,7 +15,8 @@
     ? timeFormat.format(new Date(seconds * 1000)) : '—';
 
   window.createRelayWatchView = ({request, sessionExpired, onBatchChange = () => {}}) => {
-    const names = ['Badge', 'Capability', 'Content', 'Form', 'Enabled', 'Site', 'Interval', 'SiteHint', 'Save', 'Check',
+    const names = ['Badge', 'Capability', 'Content', 'Form', 'Enabled', 'Site', 'Interval', 'SiteHint',
+      'TaskConcurrencyField', 'TaskConcurrency', 'Save', 'Check',
       'Notice', 'Status', 'Message', 'LastScan', 'NextScan', 'Count', 'Results', 'ResultsHint', 'Rows', 'AdminLink',
       'Retries', 'RetryRows', 'Events', 'EventRows'];
     const ui = Object.fromEntries(names.map((name) => [name, document.getElementById(`watch${name}`)]));
@@ -34,6 +35,7 @@
 
     const visible = () => context.supported === true && context.online && context.visible && !document.hidden;
     const canUse = () => visible() && watch && !busy;
+    const concurrencyValid = () => !context.concurrencySupported || ui.TaskConcurrency.validity.valid;
 
     function renderSites(siteId) {
       const sites = [...context.savedSites.values()];
@@ -96,6 +98,7 @@
       if (!dirty) {
         ui.Enabled.checked = watch?.enabled === true;
         ui.Interval.value = watch?.interval_minutes ?? 5;
+        ui.TaskConcurrency.value = watch?.task_concurrency ?? 1;
       }
       renderSites(dirty ? ui.Site.value : watch?.site_id || '');
       const siteReady = context.sitesStatus === 'ready';
@@ -103,8 +106,10 @@
         : siteReady && context.savedSites.size === 0 ? '请先在上方连接并保存一个中转站。' : '';
       ui.Enabled.disabled = ui.Interval.disabled = !canUse();
       ui.Site.disabled = !canUse() || !siteReady || Boolean(watch?.active_batch_id);
+      ui.TaskConcurrencyField.hidden = !context.concurrencySupported;
+      ui.TaskConcurrency.disabled = !context.concurrencySupported || !canUse();
       ui.Save.disabled = !canUse() || !dirty || (ui.Enabled.checked && (!siteReady || !context.savedSites.has(ui.Site.value)))
-        || !ui.Interval.validity.valid;
+        || !ui.Interval.validity.valid || !concurrencyValid();
       ui.Check.disabled = !canUse() || !watch?.enabled || watch.running || watch.status === 'paused' || !siteReady || !context.savedSites.has(watch.site_id);
       ui.Notice.textContent = readError || notice || (watch ? '' : '正在读取自动恢复设置。');
       if (!watch) return;
@@ -220,10 +225,13 @@
     ui.Enabled.addEventListener('change', edit);
     ui.Site.addEventListener('change', edit);
     ui.Interval.addEventListener('input', edit);
+    ui.TaskConcurrency.addEventListener('input', edit);
     ui.Form.addEventListener('submit', (event) => {
       event.preventDefault();
       if (ui.Save.disabled) return;
-      change('configure', {enabled: ui.Enabled.checked, site_id: ui.Site.value || null, interval_minutes: Number(ui.Interval.value)}, '已保存自动恢复设置。');
+      const settings = {enabled: ui.Enabled.checked, site_id: ui.Site.value || null, interval_minutes: Number(ui.Interval.value)};
+      if (context.concurrencySupported) settings.task_concurrency = ui.TaskConcurrency.valueAsNumber;
+      change('configure', settings, '已保存自动恢复设置。');
     });
     ui.Check.addEventListener('click', () => {
       if (!ui.Check.disabled) change('check', {}, '已请求立即检查。');
@@ -240,8 +248,11 @@
         if (!Number.isInteger(interval) || interval < 1 || interval > 60) {
           throw new Error('请在自动检查区填写 1 至 60 分钟的检测间隔。');
         }
+        if (!concurrencyValid()) throw new Error('请在自动检查区填写 1 至 20 的任务并发数。');
         if (watch?.active_batch_id) throw new Error('当前正在恢复账号，请等待结束后再导入。');
-        return {site_id: ui.Site.value, interval_minutes: interval};
+        const settings = {site_id: ui.Site.value, interval_minutes: interval};
+        if (context.concurrencySupported) settings.task_concurrency = ui.TaskConcurrency.valueAsNumber;
+        return settings;
       },
       imported(data) {
         if (data.watch) {
